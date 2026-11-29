@@ -62,6 +62,8 @@ Please check out the [configuration](https://docs.traduora.co/docs/configuration
 
 Please check [deployment](https://docs.traduora.co/docs/deployment) documents for more information on deploying Traduora.
 
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/template/traduora)
+
 [![Deploy on Elestio](https://elest.io/images/logos/deploy-to-elestio-btn.png)](https://elest.io/open-source/traduora)
 
 [![Deploy to ZopDay](https://zop.dev/deploytozopday-inkhard.svg)](https://zop.dev/zopday/app/deploy?image=everco/ever-traduora&port=8080&name=traduora&utm_source=github&utm_medium=one_click&utm_content=ever-traduora)
