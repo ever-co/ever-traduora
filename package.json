@@ -128,6 +128,7 @@
     "**/@npmcli/map-workspaces/minimatch": "^11.0.9",
     "**/@npmcli/package-json/glob": "^14.0.6",
     "**/@tufjs/models/minimatch": "^11.0.9",
+    "**/lerna-changelog/**/cacache/glob": "^7.2.3",
     "**/cacache/glob": "^14.0.6",
     "**/ignore-walk/minimatch": "^11.0.9",
     "**/libnpmdiff/minimatch": "^11.0.9",
