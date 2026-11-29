@@ -84,6 +84,9 @@ const config: Config = {
         docs: {
           sidebarPath: './sidebars.ts',
           path: '../docs/',
+          // docs/saas holds the design and handover notes of the hosted service, read in the repository, not pages of
+          // this site. Setting `exclude` replaces Docusaurus' default list, which the first four entries repeat.
+          exclude: ['**/_*.{js,jsx,ts,tsx,md,mdx}', '**/_*/**', '**/*.test.{js,jsx,ts,tsx}', '**/__tests__/**', 'saas/**'],
           routeBasePath: '/',
           editUrl: 'https://github.com/ever-co/ever-traduora/tree/develop/docs/',
         },
