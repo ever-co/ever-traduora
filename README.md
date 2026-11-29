@@ -6,9 +6,6 @@
 [![Docker Pulls](https://img.shields.io/docker/pulls/traduora/traduora)](https://hub.docker.com/r/traduora/traduora)
 [![Get help on Codementor](https://cdn.codementor.io/badges/get_help_github.svg)](https://www.codementor.io/evereq?utm_source=github&utm_medium=button&utm_term=evereq&utm_campaign=github)
 
-[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/template/traduora)
-
-
 ## 💡 What's New
 
 - 🔥🔥🔥 we just released [Ever Works](https://github.com/ever-works/ever-works) - An open agentic runtime that autonomously researches, ships, and maintains entire businesses, 24/7. Please grab it now from <https://github.com/ever-works/ever-works> and make it ⭐⭐⭐ on GitHub!
@@ -64,6 +61,8 @@ Please check out the [configuration](https://docs.traduora.co/docs/configuration
 ### Deployments
 
 Please check [deployment](https://docs.traduora.co/docs/deployment) documents for more information on deploying Traduora.
+
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/template/traduora)
 
 [![Deploy on Elestio](https://elest.io/images/logos/deploy-to-elestio-btn.png)](https://elest.io/open-source/traduora)
 
