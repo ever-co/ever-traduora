@@ -8,6 +8,12 @@ To download the source code for each release, check out [GitHub](https://github.
 
 ## next
 
+- SQLite: deleting a term or a locale deletes its translations again. Since two old migrations rebuilt the translation
+  table without its foreign keys, those translations stayed in the database. The upgrade restores the foreign keys and
+  removes the translations left behind by terms and locales deleted before; every other translation and its labels stay.
+  The index on the translation's modification date, which the monthly count of changed translations reads, is kept.
+  PostgreSQL and MySQL are not touched
+
 - XLIFF 1.2 export: a translation with `&amp;` in it (`Use &amp; for an ampersand`) is written with every `&` escaped
   (`<target>Use &amp;amp; for an ampersand</target>`, also in `<source>`) and reads back as it was saved. Before, the
   export wrote `Use &amp; for an ampersand`, which translation tools and Traduora's own import read as

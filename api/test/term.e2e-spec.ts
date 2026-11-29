@@ -4,6 +4,7 @@ import './util';
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { createAndMigrateApp, signupTestUser, TestingUser, createTestProject, TestingProject } from './util';
+import { Translation } from '../src/entity/translation.entity';
 
 describe('TermController (e2e)', () => {
   let app: INestApplication;
@@ -266,16 +267,7 @@ describe('TermController (e2e)', () => {
       });
   });
 
-  const countTranslationsForTerm = async (termId: string): Promise<number> => {
-    const row = await app
-      .get(Connection)
-      .createQueryBuilder()
-      .select('COUNT(*)', 'count')
-      .from('translation', 'translation')
-      .where('translation.term_id = :termId', { termId })
-      .getRawOne();
-    return Number(row.count);
-  };
+  const countTranslationsForTerm = async (termId: string): Promise<number> => app.get(Connection).getRepository(Translation).countBy({ termId });
 
   const createTranslatedTerm = async (): Promise<string> => {
     let termId = '';
