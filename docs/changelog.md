@@ -8,7 +8,7 @@ To download the source code for each release, check out [GitHub](https://github.
 
 ## next
 
-- [PR-555:](https://github.com/ever-co/ever-traduora/pull/555) Fix slow imports and flat exports for projects with many terms (thanks @joelsoedito)
+- [PR-555:](https://github.com/ever-co/ever-traduora/pull/555) Fix slow flat exports (JSON flat, YAML flat, properties, strings, gettext) for projects with many terms (thanks @joelsoedito)
 
 - SQLite: deleting a term or a locale deletes its translations again. Since two old migrations rebuilt the translation
   table without its foreign keys, those translations stayed in the database. The upgrade restores the foreign keys and
