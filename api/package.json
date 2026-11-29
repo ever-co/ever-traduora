@@ -123,6 +123,15 @@
     "webpack-cli": "^5.1.4",
     "webpack-node-externals": "^3.0.0"
   },
+  "resolutions": {
+    "**/@nestjs/cli/glob": "^14.0.6",
+    "**/nodemon/minimatch": "^11.0.9",
+    "**/typeorm/glob": "^14.0.6",
+    "@babel/core": "^7.29.16",
+    "browserslist": "^4.29.6",
+    "caniuse-lite": "^1.0.30001829",
+    "qs": "^6.17.1"
+  },
   "jest": {
     "moduleFileExtensions": [
       "js",
