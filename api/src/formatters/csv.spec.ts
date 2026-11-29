@@ -1,4 +1,4 @@
-import * as parse from 'csv-parse';
+import { parse } from 'csv-parse';
 import { IntermediateTranslationFormat } from '../domain/formatters';
 import { csvExporter, csvParser } from './csv';
 import { loadFixture, riskyPayloads, simpleFormatFixture } from './fixtures';
@@ -8,10 +8,12 @@ const parseRows = (csv: string): Promise<string[][]> =>
   new Promise((resolve, reject) => parse(csv, { skip_empty_lines: true }, (err, rows) => (err ? reject(err) : resolve(rows))));
 
 // Reads the cells the way a spreadsheet whose list separator is ';' does: a new cell starts after every ';'.
-// `relax` keeps a quote inside a cell as text (csv-parse 4 name of the `relax_quotes` option)
+// `relax_quotes` keeps a quote inside a cell as text
 const parseSemicolonRows = (csv: string): Promise<string[][]> =>
   new Promise((resolve, reject) =>
-    parse(csv, { delimiter: ';', relax: true, relax_column_count: true, skip_empty_lines: true }, (err, rows) => (err ? reject(err) : resolve(rows))),
+    parse(csv, { delimiter: ';', relax_quotes: true, relax_column_count: true, skip_empty_lines: true }, (err, rows) =>
+      err ? reject(err) : resolve(rows),
+    ),
   );
 
 test('should parse csv files', async () => {
