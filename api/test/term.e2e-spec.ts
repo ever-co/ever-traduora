@@ -92,6 +92,91 @@ describe('TermController (e2e)', () => {
       });
   });
 
+  it('/api/v1/projects/:projectId/terms/filter-by-label (GET) should return the terms with the label, each with all of its labels', async () => {
+    const createLabel = async (value: string) => {
+      const res = await request(app.getHttpServer())
+        .post(`/api/v1/projects/${testProject.id}/labels`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .send({ value, color: '#202020' })
+        .expect(201);
+      return res.body.data.id as string;
+    };
+    const createTerm = async (value: string) => {
+      const res = await request(app.getHttpServer())
+        .post(`/api/v1/projects/${testProject.id}/terms`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .send({ value })
+        .expect(201);
+      return res.body.data.id as string;
+    };
+    const labelTerm = async (labelId: string, termId: string) => {
+      await request(app.getHttpServer())
+        .post(`/api/v1/projects/${testProject.id}/labels/${labelId}/terms/${termId}`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .expect(201);
+    };
+
+    const labelA = await createLabel('label-a');
+    const labelB = await createLabel('label-b');
+    const both = await createTerm('term.both');
+    const onlyB = await createTerm('term.only-b');
+    await createTerm('term.unlabelled');
+    await labelTerm(labelA, both);
+    await labelTerm(labelB, both);
+    await labelTerm(labelB, onlyB);
+
+    await request(app.getHttpServer())
+      .get(`/api/v1/projects/${testProject.id}/terms/filter-by-label`)
+      .query({ labelId: labelA })
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .expect(200)
+      .expect(res => {
+        expect(res.body.data).toHaveLength(1);
+        expect(res.body.data[0]).toHaveExactProperties(['id', 'value', 'context', 'labels', 'date']);
+        expect(res.body.data[0].id).toEqual(both);
+        expect(res.body.data[0].labels).toHaveLength(2);
+        expect(res.body.data[0].labels.map(l => l.id)).toEqual(expect.arrayContaining([labelA, labelB]));
+      });
+
+    await request(app.getHttpServer())
+      .get(`/api/v1/projects/${testProject.id}/terms/filter-by-label`)
+      .query({ labelId: labelB })
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .expect(200)
+      .expect(res => {
+        expect(res.body.data.map(t => t.value)).toEqual(['term.both', 'term.only-b']);
+        expect(res.body.data[0].labels).toHaveLength(2);
+        expect(res.body.data[0].labels.map(l => l.id)).toEqual(expect.arrayContaining([labelA, labelB]));
+        expect(res.body.data[1].labels.map(l => l.id)).toEqual([labelB]);
+      });
+  });
+
+  it('/api/v1/projects/:projectId/terms/filter-by-label (GET) should refuse a repeated or nested labelId with 400', async () => {
+    const label = await request(app.getHttpServer())
+      .post(`/api/v1/projects/${testProject.id}/labels`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .send({ value: 'label-a', color: '#202020' })
+      .expect(201);
+    const labelId = label.body.data.id as string;
+    const filter = (query: string) =>
+      request(app.getHttpServer())
+        .get(`/api/v1/projects/${testProject.id}/terms/filter-by-label${query}`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`);
+
+    // The extended query parser gives a repeated or bracketed labelId as an array, a keyed one as an object
+    for (const query of [`?labelId=${labelId}&labelId=${labelId}`, '?labelId=a&labelId=b', `?labelId[]=${labelId}`, '?labelId[x]=a']) {
+      await filter(query).expect(400);
+    }
+    for (const query of ['', '?labelId=']) {
+      await filter(query)
+        .expect(200)
+        .expect(res => expect(res.body).toEqual({ data: [], message: 'No label provided for filtering' }));
+    }
+    await filter(`?labelId=${labelId}`)
+      .expect(200)
+      .expect(res => expect(res.body).toEqual({ data: [] }));
+  });
+
   it('/api/v1/projects/:projectId/terms/:termId (PATCH) should update term by id', async () => {
     let termId: string;
 
@@ -179,6 +264,75 @@ describe('TermController (e2e)', () => {
       .expect(res => {
         expect(res.body.data).toHaveLength(0);
       });
+  });
+
+  const countTranslationsForTerm = async (termId: string): Promise<number> => {
+    const row = await app
+      .get(Connection)
+      .createQueryBuilder()
+      .select('COUNT(*)', 'count')
+      .from('translation', 'translation')
+      .where('translation.term_id = :termId', { termId })
+      .getRawOne();
+    return Number(row.count);
+  };
+
+  const createTranslatedTerm = async (): Promise<string> => {
+    let termId = '';
+
+    await request(app.getHttpServer())
+      .post(`/api/v1/projects/${testProject.id}/terms`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .send({
+        value: 'term.one',
+      })
+      .expect(201)
+      .expect(res => {
+        termId = res.body.data.id;
+      });
+
+    await request(app.getHttpServer())
+      .post(`/api/v1/projects/${testProject.id}/translations`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .send({
+        code: 'de_DE',
+      })
+      .expect(201);
+
+    await request(app.getHttpServer())
+      .patch(`/api/v1/projects/${testProject.id}/translations/de_DE`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .send({
+        termId,
+        value: 'eins',
+      })
+      .expect(200);
+
+    return termId;
+  };
+
+  it('/api/v1/projects/:projectId/terms/:termId (DELETE) should also delete related translations', async () => {
+    const termId = await createTranslatedTerm();
+    expect(await countTranslationsForTerm(termId)).toEqual(1);
+
+    await request(app.getHttpServer())
+      .delete(`/api/v1/projects/${testProject.id}/terms/${termId}`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .expect(204);
+
+    expect(await countTranslationsForTerm(termId)).toEqual(0);
+  });
+
+  it('/api/v1/projects/:projectId/translations/:localeCode (DELETE) should also delete related translations', async () => {
+    const termId = await createTranslatedTerm();
+    expect(await countTranslationsForTerm(termId)).toEqual(1);
+
+    await request(app.getHttpServer())
+      .delete(`/api/v1/projects/${testProject.id}/translations/de_DE`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .expect(204);
+
+    expect(await countTranslationsForTerm(termId)).toEqual(0);
   });
 
   it('/api/v1/projects/:projectId/terms should not access terms resource if not authenticated', async () => {

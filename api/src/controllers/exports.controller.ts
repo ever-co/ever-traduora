@@ -1,5 +1,4 @@
-import { BadRequestException, Controller, Get, HttpStatus, NotFoundException, Param, Query, Req, Res, UseGuards } from '@nestjs/common';
-import { AuthGuard } from '@nestjs/passport';
+import { BadRequestException, Controller, Get, HttpStatus, NotFoundException, Param, Query, Req, Res } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Request, Response } from 'express';
 import { Repository } from 'typeorm';
@@ -28,6 +27,8 @@ import { FormatCannotHoldTermsException } from '../errors';
 import { resolveColumnName } from '../utils/alias-helper';
 import { mergeWithFallback } from '../utils/fallback-merge';
 import { getLexicalOrderClause } from '../utils/database-type-helper';
+import { computeEtag, ifNoneMatchMatches } from '../utils/conditional-get';
+import { Access } from '../access/access.decorator';
 
 @Controller('api/v1/projects/:projectId/exports')
 export class ExportsController {
@@ -38,13 +39,14 @@ export class ExportsController {
     private projectLocaleRepo: Repository<ProjectLocale>,
   ) {}
 
+  @Access('project:ExportTranslation')
   @Get()
-  @UseGuards(AuthGuard())
   @ApiTags('Exports')
   @ApiOAuth2([])
   @ApiOperation({ summary: `Export all translated terms for a project's locale` })
   @ApiProduces('application/octet-stream')
-  @ApiResponse({ status: HttpStatus.OK, description: 'File exported' })
+  @ApiResponse({ status: HttpStatus.OK, description: 'File exported; the ETag header identifies this content' })
+  @ApiResponse({ status: HttpStatus.NOT_MODIFIED, description: 'The If-None-Match header matches the current export, so no body is sent' })
   @ApiResponse({
     status: HttpStatus.BAD_REQUEST,
     description: 'Bad request, or the format cannot hold some terms of the project: the error message then names them',
@@ -91,21 +93,18 @@ export class ExportsController {
 
     const termsWithTranslations = await queryBuilder.getMany();
 
-    let termsWithTranslationsMapped = termsWithTranslations.map(t => ({
+    const termsWithTranslationsMapped = termsWithTranslations.map(t => ({
       term: t.value,
       translation: t.translations.length === 1 ? t.translations[0].value : '',
     }));
-
-    if (query.fallbackLocale) {
-      termsWithTranslationsMapped = termsWithTranslationsMapped.filter(t => t.translation !== '');
-    }
 
     const data: IntermediateTranslationFormat = {
       iso: query.locale,
       translations: termsWithTranslationsMapped,
     };
 
-    let serialized = await this.dump(query.format, data);
+    // Serialized once, at the end: with a fallback locale of the project, the merged list is what the file holds
+    let exported = data;
 
     if (query.fallbackLocale) {
       const fallbackProjectLocale = await this.projectLocaleRepo.findOne({
@@ -131,18 +130,41 @@ export class ExportsController {
 
         const fallbackTermsWithTranslations = await fallbackQueryBuilder.getMany();
 
-        const fallbackTermsWithTranslationsMapped = fallbackTermsWithTranslations.map(t => ({
+        let fallbackTermsWithTranslationsMapped = fallbackTermsWithTranslations.map(t => ({
           term: t.value,
           translation: t.translations.length === 1 ? t.translations[0].value : '',
         }));
 
-        const dataWithFallback: IntermediateTranslationFormat = {
-          iso: query.locale,
-          translations: mergeWithFallback(fallbackTermsWithTranslationsMapped, data.translations),
-        };
+        if (query.untranslated) {
+          // The fallback query loads every term of the project: keep only those the locale has not translated
+          const untranslatedTerms = new Set(data.translations.map(t => t.term));
+          fallbackTermsWithTranslationsMapped = fallbackTermsWithTranslationsMapped.filter(t => untranslatedTerms.has(t.term));
+        }
 
-        serialized = await this.dump(query.format, dataWithFallback);
+        // An empty translation of the locale must not hide the fallback's value
+        const translated = data.translations.filter(t => t.translation !== '');
+
+        exported = {
+          iso: query.locale,
+          translations: mergeWithFallback(fallbackTermsWithTranslationsMapped, translated),
+        };
       }
+    }
+
+    const serialized = await this.dump(query.format, exported);
+
+    // The export is the file that apps and CI jobs poll for. A validator lets them skip the download
+    // when nothing changed. The request was authorized above, so a 304 only goes to a permitted caller.
+    const etag = computeEtag(serialized);
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', 'private, no-cache');
+    // With TR_CORS_ENABLED, a script on another origin can read the tag only when it is exposed
+    res.setHeader('Access-Control-Expose-Headers', 'ETag');
+
+    if (ifNoneMatchMatches(req.headers['if-none-match'], etag)) {
+      res.status(HttpStatus.NOT_MODIFIED);
+      res.end();
+      return;
     }
 
     res.status(HttpStatus.OK);

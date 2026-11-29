@@ -10,22 +10,22 @@ import {
   Query,
   Req,
   UploadedFile,
-  UseGuards,
   UseInterceptors,
+  ForbiddenException,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { AuthGuard } from '@nestjs/passport';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as _ from 'lodash';
 import { EntityManager, Repository } from 'typeorm';
 import { ProjectAction } from '../domain/actions';
 import { IntermediateTranslation, IntermediateTranslationFormat } from '../domain/formatters';
 import { ImportExportFormat, ImportQuery, ImportResponse } from '../domain/http';
+import { Label } from '../entity/label.entity';
 import { Locale } from '../entity/locale.entity';
 import { ProjectLocale } from '../entity/project-locale.entity';
 import { Project } from '../entity/project.entity';
 import { Term } from '../entity/term.entity';
-import { TranslationHistory } from '../entity/translation-history.entity';
+import { changeTime, TranslationHistory } from '../entity/translation-history.entity';
 import { Translation } from '../entity/translation.entity';
 import { User } from '../entity/user.entity';
 import { csvParser } from '../formatters/csv';
@@ -36,7 +36,7 @@ import { xliffParser } from '../formatters/xliff';
 import { yamlFlatParser } from '../formatters/yaml-flat';
 import { yamlNestedParser } from '../formatters/yaml-nested';
 import AuthorizationService from '../services/authorization.service';
-import { isTransientDatabaseError, lockProject } from '../utils/database-locks';
+import { isTransientDatabaseError, lockAccountForShare, lockProject } from '../utils/database-locks';
 import { DbType, isDbType } from '../utils/database-type-helper';
 import { gettextParser } from '../formatters/gettext';
 import { stringsParser } from '../formatters/strings';
@@ -46,7 +46,10 @@ import { phpParser } from '../formatters/php';
 import { ApiFile } from './../decorators/api-file.decorator';
 import { resXParser } from '../formatters/resx';
 import { arbParser } from '../formatters/arb';
-import { MalformedImportException, PaymentRequiredException } from './../errors';
+import { MalformedImportException, OrganizationException, PaymentRequiredException, PlanLimitException } from './../errors';
+import { lockOrganizationForStrings } from '../services/organization/organization-membership';
+import { assertProjectStrings, recountStrings } from '../services/organization/organization-usage';
+import { Access } from '../access/access.decorator';
 
 @Controller('api/v1/projects/:projectId/imports')
 @ApiTags('Imports')
@@ -59,9 +62,9 @@ export class ImportController {
     @InjectRepository(Locale) private localeRepo: Repository<Locale>,
   ) {}
 
+  @Access('project:ImportTranslation')
   @Post()
   @HttpCode(HttpStatus.OK)
-  @UseGuards(AuthGuard())
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 1024 * 1024 } })) // 1024 KB max size
   @ApiOAuth2([])
   @ApiOperation({ summary: 'Import a translation file' })
@@ -95,7 +98,16 @@ export class ImportController {
       // lock, not as of the import's first read.
       const lockLocale = !isDbType(DbType.BETTER_SQLITE3);
       const run = async (entityManager: EntityManager) => {
+        // The global lock order: the importer's account (for share: the history below references it), the project, then
+        // (SaaS mode) its organization, whose lock counts the strings
+        if (user instanceof User) {
+          await lockAccountForShare(entityManager, user.id);
+        }
         await lockProject(entityManager, membership.project.id);
+        const organization = await lockOrganizationForStrings(entityManager, membership.project);
+        // The upload was read after the access check: access that ended since (removed from the project or the
+        // organization, organization suspended) stops the import here, before anything is written
+        await this.auth.recheckProjectAccess(entityManager, user, membership.project.id, ProjectAction.ImportTranslation);
 
         let projectLocale: ProjectLocale | undefined = await entityManager.findOne(ProjectLocale, {
           where: { project: { id: membership.project.id }, locale: { code: locale.code } },
@@ -105,6 +117,7 @@ export class ImportController {
           await entityManager.findOne(ProjectLocale, { where: { id: projectLocale.id }, lock: { mode: 'pessimistic_write' } });
         }
 
+        const createsLocale = !projectLocale;
         if (!projectLocale) {
           // Extract into service for creating project locales
           projectLocale = this.projectLocaleRepo.create({
@@ -116,6 +129,16 @@ export class ImportController {
           projectLocale = await entityManager.save(ProjectLocale, projectLocale);
           await entityManager.increment(Project, { id: membership.project.id }, 'localesCount', 1);
         }
+
+        // The locale's translations as stored, read once before the values are replaced: their values for the overwrite
+        // option and the history, the ids of their labels so the import adds only the labels of their terms they lack.
+        // Read before the labels of the terms: a label removed from a term and then from a translation after this read is
+        // not one the import adds back
+        const stored = await entityManager.find(Translation, {
+          select: { termId: true, value: true, labels: { id: true } },
+          relations: { labels: true },
+          where: { projectLocaleId: projectLocale.id },
+        });
 
         // Find existing terms and determine which terms to create
         const existingTerms = await entityManager.find(Term, {
@@ -129,25 +152,54 @@ export class ImportController {
         // Check the plan limit against the counts as they stand inside this transaction (the project is locked, and the
         // locale is already counted if this import created it), so no locale is counted twice
         const project = await entityManager.findOneOrFail(Project, { where: { id: membership.project.id }, relations: ['plan'] });
-        if (project.localesCount * (project.termsCount + termsToAdd.length) > project.plan.maxStrings) {
+        if (organization) {
+          // SaaS mode: the organization's plan, from the project's strings before this import to after it
+          const before = (project.localesCount - (createsLocale ? 1 : 0)) * project.termsCount;
+          const after = project.localesCount * (project.termsCount + termsToAdd.length);
+          await assertProjectStrings(entityManager, organization, project.id, before, after, user instanceof User ? user.id : null);
+        } else if (project.localesCount * (project.termsCount + termsToAdd.length) > project.plan.maxStrings) {
           throw new PaymentRequiredException('request would exceed plan limit');
         }
 
         const addedTerms = await entityManager.save(Term, termsToAdd);
         const allTerms = [...addedTerms, ...existingTerms];
 
-        const translationsToAdd = this.determineTranslationsToAdd(allTerms, incoming.translations, projectLocale);
+        let translationsToAdd = this.determineTranslationsToAdd(allTerms, incoming.translations, projectLocale, stored);
+
+        if (query.overwrite === false) {
+          translationsToAdd = this.withoutStoredTranslations(translationsToAdd, stored);
+        }
 
         await entityManager.increment(Project, { id: membership.project.id }, 'termsCount', termsToAdd.length);
 
-        // Read before the values are replaced
-        const historyToAdd = await this.determineHistoryToAdd(entityManager, projectLocale, translationsToAdd, user instanceof User ? user : null);
+        const historyToAdd = await this.determineHistoryToAdd(
+          entityManager,
+          projectLocale,
+          translationsToAdd,
+          stored,
+          user instanceof User ? user : null,
+        );
 
-        await entityManager.save(Translation, translationsToAdd);
+        // The values without the labels relation: TypeORM saves a relation as the whole set, so the label sets read above
+        // would undo a label that a request added to or removed from one of these translations since
+        await entityManager.save(
+          Translation,
+          translationsToAdd.map(({ labels, ...values }) => values),
+        );
+        await this.addMissingLabels(entityManager, translationsToAdd, stored);
 
-        // Many rows per statement, in chunks that stay within every database's limit on query parameters
+        // Many rows per statement, in chunks that stay within every database's limit on query parameters, with one time
+        // for the whole import: its changes are made at once
+        const time = changeTime();
         for (const chunk of _.chunk(historyToAdd, 500)) {
-          await entityManager.insert(TranslationHistory, chunk);
+          await entityManager.insert(
+            TranslationHistory,
+            chunk.map(row => ({ ...row, ...time })),
+          );
+        }
+
+        if (organization) {
+          await recountStrings(entityManager, organization.id);
         }
 
         return {
@@ -165,8 +217,17 @@ export class ImportController {
 
       return await (lockLocale ? this.termRepo.manager.transaction('READ COMMITTED', run) : this.termRepo.manager.transaction(run));
     } catch (error) {
-      if (error instanceof PaymentRequiredException) {
+      if (error instanceof PlanLimitException) {
+        // The organization's plan: what it allows and what is used, for the upgrade message
+        throw error;
+      } else if (error instanceof PaymentRequiredException) {
         throw new PaymentRequiredException('request would exceed plan limit');
+      } else if (error instanceof OrganizationException) {
+        // A suspended organization answers as on every other route (organization_suspended)
+        throw error;
+      } else if (error instanceof ForbiddenException) {
+        // The access re-check under the lock refused (a role or membership lost during the upload): still a 403
+        throw error;
       } else if (isTransientDatabaseError(error)) {
         // Answered as such (try again), not as a missing resource
         throw error;
@@ -200,8 +261,14 @@ export class ImportController {
     return termsToAdd;
   }
 
-  private determineTranslationsToAdd(allTerms: Term[], incomingItems: IntermediateTranslation[], projectLocale: ProjectLocale): Translation[] {
+  private determineTranslationsToAdd(
+    allTerms: Term[],
+    incomingItems: IntermediateTranslation[],
+    projectLocale: ProjectLocale,
+    stored: Pick<Translation, 'termId' | 'labels'>[],
+  ): Translation[] {
     const termsByValue = new Map<string, Term>(allTerms.map(term => [term.value, term]));
+    const storedLabels = new Map<string, Label[]>(stored.map(translation => [translation.termId, translation.labels ?? []]));
 
     // One translation per term; if a term is repeated in the file the last value wins
     const translationsByTermId = new Map<string, Translation>();
@@ -213,13 +280,18 @@ export class ImportController {
         throw new Error('missing term for translation');
       }
 
+      // The labels the translation has after the import: a new one gets the labels of its term, a stored one keeps its own
+      // labels and gets those of its term (only the ones it lacks are written, see addMissingLabels)
+      const ownLabels = storedLabels.get(term.id);
+      const labels = ownLabels ? _.uniqBy([...ownLabels, ...(term.labels ?? [])], label => label.id) : term.labels;
+
       translationsByTermId.set(
         term.id,
         this.translationRepo.create({
           termId: term.id,
           projectLocaleId: projectLocale.id,
           value: translation.translation,
-          labels: term.labels,
+          labels,
         }),
       );
     }
@@ -228,20 +300,68 @@ export class ImportController {
   }
 
   /**
+   * Adds to each imported translation the labels it lacked when the import read it (`stored`): the labels of its term.
+   * The rows are only inserted, and one that already exists is skipped, so a label that a request added to or removed
+   * from the translation while the import runs stays as that request left it.
+   */
+  private async addMissingLabels(
+    entityManager: EntityManager,
+    translations: Translation[],
+    stored: Pick<Translation, 'termId' | 'labels'>[],
+  ): Promise<void> {
+    // By term: the locale has one translation per term
+    const storedLabelIds = new Map<string, Set<string>>(
+      stored.map(translation => [translation.termId, new Set((translation.labels ?? []).map(label => label.id))]),
+    );
+
+    // The join table belongs to Label.translations; its columns are named after each database's naming strategy
+    const relation = entityManager.connection.getMetadata(Translation).findRelationWithPropertyPath('labels');
+    const junction = relation.junctionEntityMetadata;
+    const labelColumns = relation.isManyToManyOwner ? junction.inverseColumns : junction.ownerColumns;
+    const translationColumns = relation.isManyToManyOwner ? junction.ownerColumns : junction.inverseColumns;
+
+    const rows: Record<string, unknown>[] = [];
+    for (const translation of translations) {
+      const lacking = (translation.labels ?? []).filter(label => !storedLabelIds.get(translation.termId)?.has(label.id));
+      for (const label of lacking) {
+        const row: Record<string, unknown> = {};
+        labelColumns.forEach(column => (row[column.databaseName] = column.referencedColumn.getEntityValue(label)));
+        translationColumns.forEach(column => (row[column.databaseName] = column.referencedColumn.getEntityValue(translation)));
+        rows.push(row);
+      }
+    }
+
+    // Many rows per statement, in chunks that stay within every database's limit on query parameters
+    for (const chunk of _.chunk(rows, 500)) {
+      await entityManager.createQueryBuilder().insert().into(junction.tableName).values(chunk).orIgnore().execute();
+    }
+  }
+
+  /**
+   * Drops the translations of terms that already have a non-empty value in the locale, so an import that must not
+   * overwrite only fills what is empty or missing.
+   */
+  private withoutStoredTranslations(translations: Translation[], stored: { termId: string; value: string }[]): Translation[] {
+    const filled = new Set<string>(stored.filter(translation => translation.value !== '').map(translation => translation.termId));
+    return translations.filter(translation => !filled.has(translation.termId));
+  }
+
+  /**
    * The history of the translations an import changes: one entry per translation whose value differs from the stored
-   * one, numbered after that translation's latest change. Two queries for the whole import, whatever its size.
+   * one (`stored`, as read before the import), numbered after that translation's latest change. One query for the whole
+   * import, whatever its size.
    */
   private async determineHistoryToAdd(
     entityManager: EntityManager,
     projectLocale: ProjectLocale,
     translations: Translation[],
+    stored: { termId: string; value: string }[],
     user: User | null,
   ): Promise<Partial<TranslationHistory>[]> {
     if (translations.length === 0) {
       return [];
     }
 
-    const stored = await entityManager.find(Translation, { select: { termId: true, value: true }, where: { projectLocaleId: projectLocale.id } });
     const previousValues = new Map<string, string>(stored.map(translation => [translation.termId, translation.value]));
     const changed = translations.filter(translation => (previousValues.get(translation.termId) ?? '') !== translation.value);
     if (changed.length === 0) {

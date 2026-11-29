@@ -12,7 +12,9 @@ export interface Identity {
 /** An invitation the person may accept when creating their account. */
 export interface PendingInvite {
   id: string;
-  projectName: string;
+  // A project invite names its project, an organization invite (SaaS mode) its organization
+  projectName?: string;
+  organizationName?: string;
 }
 
 /** What the sign-up confirmation screen shows, from the API's `signup_confirmation_required` answer. */
@@ -39,4 +41,11 @@ export interface PendingAuthorization {
   codeVerifier: string;
   intent: 'signin' | 'connect';
   createdAt: number;
+  /** Where a sign-in returns to once it succeeds: a path of this app (for example the provisioning page). */
+  returnTo?: string;
+}
+
+/** A path of this app to return to after a sign-in: an absolute path, never another site (`//host`, `/\host`). */
+export function localReturnPath(value: unknown): string | undefined {
+  return typeof value === 'string' && /^\/(?![/\\])/.test(value) && value.length <= 512 ? value : undefined;
 }

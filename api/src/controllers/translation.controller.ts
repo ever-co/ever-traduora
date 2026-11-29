@@ -12,9 +12,7 @@ import {
   Post,
   Query,
   Req,
-  UseGuards,
 } from '@nestjs/common';
-import { AuthGuard } from '@nestjs/passport';
 import { ApiOAuth2, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as _ from 'lodash';
@@ -33,29 +31,16 @@ import { Locale } from '../entity/locale.entity';
 import { ProjectLocale } from '../entity/project-locale.entity';
 import { Project } from '../entity/project.entity';
 import { Term } from '../entity/term.entity';
-import { TranslationHistory } from '../entity/translation-history.entity';
+import { changeTime, TranslationHistory } from '../entity/translation-history.entity';
 import { Translation } from '../entity/translation.entity';
 import { User } from '../entity/user.entity';
 import AuthorizationService from '../services/authorization.service';
-import { lockProject } from '../utils/database-locks';
+import { isUniqueViolation } from '../services/ever-id-session.service';
+import { lockProject, readCommittedTransaction, translationEditLockKey, withEditLock } from '../utils/database-locks';
+import { lockOrganizationForStrings } from '../services/organization/organization-membership';
+import { assertStringsAdded, recountStrings } from '../services/organization/organization-usage';
 import { DbType, isDbType } from '../utils/database-type-helper';
-
-const editLocks = new Map<string, Promise<unknown>>();
-
-/** Runs the work after every earlier work with the same key, one at a time, whether or not the earlier work failed */
-async function withEditLock<T>(key: string, work: () => Promise<T>): Promise<T> {
-  const previous = editLocks.get(key) ?? Promise.resolve();
-  const run = previous.then(work);
-  const tail = run.catch(() => undefined);
-  editLocks.set(key, tail);
-  try {
-    return await run;
-  } finally {
-    if (editLocks.get(key) === tail) {
-      editLocks.delete(key);
-    }
-  }
-}
+import { Access } from '../access/access.decorator';
 
 export const DEFAULT_HISTORY_LIMIT = 50;
 export const MAX_HISTORY_LIMIT = 100;
@@ -70,7 +55,6 @@ export function parseHistoryLimit(raw: unknown): number {
 }
 
 @Controller('api/v1/projects/:projectId/translations')
-@UseGuards(AuthGuard())
 @ApiOAuth2([])
 @ApiTags('Translations')
 export default class TranslationController {
@@ -80,10 +64,10 @@ export default class TranslationController {
     @InjectRepository(ProjectLocale) private projectLocaleRepo: Repository<ProjectLocale>,
     @InjectRepository(Term) private termRepo: Repository<Term>,
     @InjectRepository(Locale) private localeRepo: Repository<Locale>,
-    @InjectRepository(Project) private projectRepo: Repository<Project>,
     @InjectRepository(TranslationHistory) private historyRepo: Repository<TranslationHistory>,
   ) {}
 
+  @Access('project:ViewTranslation')
   @Get()
   @ApiOperation({ summary: 'List all translation locales for a project' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Success', type: ListProjectLocalesResponse })
@@ -106,6 +90,7 @@ export default class TranslationController {
     };
   }
 
+  @Access('project:AddTranslation')
   @Post()
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Add a new translation locale for a project' })
@@ -129,8 +114,13 @@ export default class TranslationController {
       project: membership.project,
     });
 
-    await this.termRepo.manager.transaction(async entityManager => {
+    await readCommittedTransaction(this.termRepo.manager, async entityManager => {
+      // The project first, then (SaaS mode) its organization, whose lock counts the strings: the global lock order
       await lockProject(entityManager, membership.project.id);
+      const organization = await lockOrganizationForStrings(entityManager, membership.project);
+      if (organization) {
+        await assertStringsAdded(entityManager, organization, membership.project.id, { locales: 1 }, user instanceof User ? user.id : null);
+      }
       await entityManager.save(projectLocale);
       const terms = await entityManager.find(Term, { where: { project: { id: projectId } }, relations: ['labels'] });
       const translations = terms.map(term =>
@@ -143,6 +133,9 @@ export default class TranslationController {
       );
       await entityManager.save(translations);
       await entityManager.increment(Project, { id: membership.project.id }, 'localesCount', 1);
+      if (organization) {
+        await recountStrings(entityManager, organization.id);
+      }
     });
 
     const result = await this.projectLocaleRepo.findOneByOrFail({
@@ -165,6 +158,7 @@ export default class TranslationController {
     };
   }
 
+  @Access('project:ViewTranslation')
   @Get(':localeCode')
   @ApiOperation({ summary: `List translated terms for a locale` })
   @ApiResponse({ status: HttpStatus.OK, description: 'Success', type: ListTermTranslatonsResponse })
@@ -204,6 +198,7 @@ export default class TranslationController {
     }
   }
 
+  @Access('project:EditTranslation')
   @Patch(':localeCode')
   @ApiOperation({ summary: `Update a term's translation` })
   @ApiResponse({ status: HttpStatus.OK, description: 'Updated', type: TermTranslatonResponse })
@@ -242,7 +237,6 @@ export default class TranslationController {
           project: { id: projectId },
           id: payload.termId,
         },
-        relations: ['labels'],
       });
     } catch (error) {
       throw new NotFoundException('project term not found');
@@ -266,16 +260,19 @@ export default class TranslationController {
    * transaction also holds a row lock, which serializes edits across several API instances too. SQLite has a single
    * connection that TypeORM shares between transactions, so two transactions open at once would nest into each other:
    * there, every edit waits for the one before it. Elsewhere the edit also holds its locale and its term locked for
-   * share, in that order and before the translation: it waits for an import into that locale and for a delete of the
-   * term to commit, and they wait for it. A locale or term deleted meanwhile is not found.
+   * share, in that order and before the translation: it waits for an import into that locale, for a delete of the term
+   * and for a label added to the term to commit, and they wait for it. A locale or term deleted meanwhile is not found.
+   * A translation it adds gets the labels of the term as read after that lock (read committed, on MySQL too), so a label
+   * added to the term meanwhile is either among them or labels the translation once this commits (lockTerm). It is
+   * inserted, never saved over: one that another API instance added meanwhile keeps its labels and gets the value.
    */
   private saveTranslation(projectLocale: ProjectLocale, term: Term, value: string, user: User | null): Promise<Translation> {
     const where = { termId: term.id, projectLocaleId: projectLocale.id };
     const useRowLock = !isDbType(DbType.BETTER_SQLITE3);
-    const key = useRowLock ? `${projectLocale.id}:${term.id}` : 'sqlite';
+    const key = translationEditLockKey(projectLocale.id, term.id);
 
     return withEditLock(key, () =>
-      this.translationRepo.manager.transaction(async (em: EntityManager) => {
+      readCommittedTransaction(this.translationRepo.manager, async (em: EntityManager) => {
         const share = useRowLock ? { lock: { mode: 'pessimistic_read' as const } } : {};
         if (!(await em.findOne(ProjectLocale, { where: { id: projectLocale.id }, ...share }))) {
           throw new NotFoundException('project locale not found');
@@ -283,25 +280,46 @@ export default class TranslationController {
         if (!(await em.findOne(Term, { where: { id: term.id }, ...share }))) {
           throw new NotFoundException('project term not found');
         }
-        const locked = await em.findOne(Translation, { where, ...(useRowLock ? { lock: { mode: 'pessimistic_write' as const } } : {}) });
-        const previousValue = locked?.value ?? '';
+        const writeLock = useRowLock ? { lock: { mode: 'pessimistic_write' as const } } : {};
+        const locked = await em.findOne(Translation, { where, ...writeLock });
+        let previousValue = locked?.value ?? '';
 
         if (!locked) {
-          await em.save(
-            em.create(Translation, {
-              value,
-              projectLocale,
-              term,
-              labels: term.labels, // Copy term labels on creation
-            }),
-          );
+          // Copy term labels on creation, as they are now that the term is locked
+          const { labels } = await em.findOneOrFail(Term, { where: { id: term.id }, relations: ['labels'] });
+          try {
+            // Inserted, never saved over, in a savepoint of its own (on Postgres a failed statement ends the transaction).
+            // A missing row takes no lock (read committed), so another API instance can add the translation meanwhile, by a
+            // first save or a label that adds it: saving over that row would drop the labels it has
+            await em.transaction(async savepoint => {
+              await savepoint.insert(Translation, { ...where, value });
+              if (labels.length > 0) {
+                await savepoint
+                  .createQueryBuilder()
+                  .relation(Translation, 'labels')
+                  .of(where)
+                  .add(labels.map(l => l.id));
+              }
+            });
+          } catch (error) {
+            if (!isUniqueViolation(error)) {
+              throw error;
+            }
+            // The translation the other instance added: its labels stay, and the value is saved over its own
+            previousValue = (await em.findOneOrFail(Translation, { where, ...writeLock })).value;
+            if (previousValue !== value) {
+              await em.update(Translation, where, { value });
+            }
+          }
         } else if (previousValue !== value) {
           await em.update(Translation, where, { value });
         }
 
         if (previousValue !== value) {
           const latest = await em.findOne(TranslationHistory, { where, order: { revision: 'DESC' } });
-          await em.save(em.create(TranslationHistory, { ...where, revision: (latest?.revision ?? 0) + 1, previousValue, value, user }));
+          await em.save(
+            em.create(TranslationHistory, { ...where, revision: (latest?.revision ?? 0) + 1, previousValue, value, user, ...changeTime() }),
+          );
         }
 
         return em.findOneOrFail(Translation, { where, relations: ['labels'] });
@@ -309,6 +327,7 @@ export default class TranslationController {
     );
   }
 
+  @Access('project:ViewTranslation')
   @Get(':localeCode/history')
   @ApiOperation({ summary: `List the changes made to a term's translation, newest first` })
   @ApiQuery({ name: 'termId', required: true })
@@ -359,6 +378,7 @@ export default class TranslationController {
     };
   }
 
+  @Access('project:DeleteTranslation')
   @Delete(':localeCode')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: `Delete a project's locale`, description: `Deletes a project's locale and all related translations` })
@@ -369,7 +389,7 @@ export default class TranslationController {
     const user = this.auth.getRequestUserOrClient(req);
     const membership = await this.auth.authorizeProjectAction(user, projectId, ProjectAction.DeleteTranslation);
 
-    await this.projectLocaleRepo.manager.transaction(async entityManager => {
+    await readCommittedTransaction(this.projectLocaleRepo.manager, async entityManager => {
       await lockProject(entityManager, membership.project.id);
       const projectLocale = await entityManager.findOneOrFail(ProjectLocale, {
         where: {
@@ -381,6 +401,11 @@ export default class TranslationController {
       });
       await entityManager.remove(projectLocale);
       await entityManager.decrement(Project, { id: membership.project.id }, 'localesCount', 1);
+      // SaaS mode: the organization's cached strings, recounted under its lock (after the project's: the global order)
+      const organization = await lockOrganizationForStrings(entityManager, membership.project);
+      if (organization) {
+        await recountStrings(entityManager, organization.id);
+      }
     });
   }
 }

@@ -15,6 +15,12 @@ export class GetUserInfo {
   static readonly type = '[Auth] Get user info';
 }
 
+/** A fresh profile read elsewhere (`GET /users/me`), e.g. by a page that found the account pending */
+export class SetUserInfo {
+  static readonly type = '[Auth] Set user info';
+  constructor(public user: User) {}
+}
+
 export class CheckAuth {
   static readonly type = '[Auth] Check auth';
 }
@@ -34,6 +40,13 @@ export class Signup {
     public email: string,
     public password: string,
     public inviteToken?: string,
+    // SaaS mode: the name of the person's own organization
+    public organizationName?: string,
+    // SaaS mode: the versions of the terms and privacy policy accepted
+    public termsVersion?: string,
+    public privacyVersion?: string,
+    // Cloudflare Turnstile, when it is on
+    public turnstileToken?: string,
   ) {}
 }
 
@@ -56,6 +69,8 @@ export class ReceiveAuthProviderCode {
   constructor(
     public code: string,
     public oidc?: { provider: string; state: string; nonce: string; code_verifier: string },
+    /** A path of this app to go to once signed in (kept by the sign-in request that started it). */
+    public returnTo?: string,
   ) {}
 }
 
@@ -68,7 +83,8 @@ export class RedirectToAuthProvider {
   static readonly type = '[Auth] Redirect to auth provider sign in';
   constructor(
     public provider: Provider,
-    public options: { intent?: 'signin' | 'connect' } = {},
+    /** `returnTo`: a path of this app the sign-in returns to once it succeeds. */
+    public options: { intent?: 'signin' | 'connect'; returnTo?: string } = {},
   ) {}
 }
 
@@ -114,7 +130,10 @@ export const ACCOUNT_EXISTS_MESSAGE =
 
 export class ForgotPassword {
   static readonly type = '[Auth] Forgot password';
-  constructor(public email: string) {}
+  constructor(
+    public email: string,
+    public turnstileToken?: string,
+  ) {}
 }
 
 export class ResetPassword {
@@ -140,7 +159,11 @@ export class ClearMessages {
 
 export class Logout {
   static readonly type = '[Auth] Logout';
-  constructor(public reason: string | undefined = null) {}
+  /** `stay`: sign out without leaving the page (to sign in again with another account from there). */
+  constructor(
+    public reason: string | undefined = null,
+    public stay = false,
+  ) {}
 }
 
 export class MustLogin {
@@ -249,11 +272,24 @@ export class AuthState implements NgxsOnInit {
 
   @Action(GetUserInfo)
   getUserInfo(ctx: StateContext<AuthStateModel>) {
+    // The answer belongs to the session that asked: a sign-out (or another sign-in) meanwhile must not be undone
+    const token = this.tokenService.getToken();
     return this.authService.getUserSelf().pipe(
       tap(user => {
-        ctx.patchState({ user: user, isAuthenticated: true });
+        if (token && this.tokenService.getToken() === token) {
+          ctx.patchState({ user: user, isAuthenticated: true });
+        }
       }),
     );
+  }
+
+  @Action(SetUserInfo)
+  setUserInfo(ctx: StateContext<AuthStateModel>, action: SetUserInfo) {
+    // Only the profile of the account signed in now: not one read before a sign-out, nor before another tab signed in
+    // someone else (the token is shared by the tabs)
+    if (ctx.getState().isAuthenticated && !!action.user?.id && this.tokenService.userId() === action.user.id) {
+      ctx.patchState({ user: action.user });
+    }
   }
 
   @Action(GetProviders)
@@ -302,8 +338,13 @@ export class AuthState implements NgxsOnInit {
     return this.authService.updateUserSelf(action.updates).pipe(
       map(user => {
         const emailChanged = ctx.getState().user?.email !== user.email;
+        if (emailChanged) {
+          // A new address waits for its confirmation (SaaS mode): what the account still has to do comes from /users/me
+          ctx.dispatch(new GetUserInfo());
+        }
         ctx.patchState({
-          user: user,
+          // The update answers the profile only: keep what /users/me said besides it
+          user: { ...ctx.getState().user, ...user },
           errorMessage: undefined,
           statusMessage: emailChanged
             ? 'Successfully updated your information. Please confirm your new email with the link we sent to it.'
@@ -336,10 +377,15 @@ export class AuthState implements NgxsOnInit {
     ctx.patchState({ isLoading: true });
     const request = action.oidc ? { code: action.code, ...action.oidc } : action;
     return this.authService.signInWithProvider(request).pipe(
-      tap(token => ctx.dispatch(new ReceiveAPIAccessToken(token))),
+      tap(token => {
+        if (action.returnTo) {
+          ctx.patchState({ redirectTo: action.returnTo });
+        }
+        ctx.dispatch(new ReceiveAPIAccessToken(token));
+      }),
       catchError(error => {
         if (action.oidc) {
-          return this.onOidcSignInError(ctx, error);
+          return this.onOidcSignInError(ctx, error, action.returnTo);
         }
         ctx.dispatch(new AuthError('Login', error));
         return throwError(error);
@@ -381,15 +427,21 @@ export class AuthState implements NgxsOnInit {
    * An Ever ID sign-in that did not sign in: a new account waits for the confirmation screen, an account with the
    * same email is never signed in to (sign in the usual way, then connect), anything else shows its message.
    */
-  private onOidcSignInError(ctx: StateContext<AuthStateModel>, error: any) {
+  private onOidcSignInError(ctx: StateContext<AuthStateModel>, error: any, returnTo?: string) {
     const code = get(error, 'error.error.code');
     if (error?.status === 409 && code === 'signup_confirmation_required') {
       const details = get(error, 'error.error.details') as ProviderSignupConfirmation;
-      ctx.patchState({ pendingSignup: details, errorMessage: undefined });
+      // A new account is made after its confirmation screen: then the sign-in returns where it was started
+      ctx.patchState({ pendingSignup: details, errorMessage: undefined, ...(returnTo ? { redirectTo: returnTo } : {}) });
       ctx.dispatch(new Navigate(['/auth/everid/confirm']));
       return EMPTY;
     }
     if (error?.status === 409 && code === 'account_exists') {
+      // The person signs in the usual way next: that sign-in returns where this one was started (e.g. a provisioning
+      // confirmation), as a sign-in asked for by a guard does
+      if (returnTo) {
+        ctx.patchState({ redirectTo: returnTo });
+      }
       return ctx.dispatch(new ProviderSignInFailed(ACCOUNT_EXISTS_MESSAGE));
     }
     return ctx.dispatch(new ProviderSignInFailed(errorToMessage(error, 'ProviderSignIn')));
@@ -500,7 +552,7 @@ export class AuthState implements NgxsOnInit {
   @Action(ForgotPassword)
   forgotPassword(ctx: StateContext<AuthStateModel>, action: ForgotPassword) {
     ctx.patchState({ isLoading: true });
-    return this.authService.forgotPassword(action.email).pipe(
+    return this.authService.forgotPassword(action.email, action.turnstileToken).pipe(
       tap(() => {
         const statusMessage =
           'A password reset token has been sent to your email. ' +
@@ -557,7 +609,9 @@ export class AuthState implements NgxsOnInit {
   logout(ctx: StateContext<AuthStateModel>, action: Logout) {
     this.tokenService.clearToken();
     ctx.patchState({ user: undefined, isAuthenticated: false, errorMessage: action.reason, pendingConnect: undefined, identities: undefined });
-    ctx.dispatch(new Navigate(['/login']));
+    if (!action.stay) {
+      ctx.dispatch(new Navigate(['/login']));
+    }
   }
 
   @Action(ClearMessages)
