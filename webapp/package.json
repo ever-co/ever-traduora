@@ -42,7 +42,7 @@
     "@ngxs/router-plugin": "3.8.2",
     "@ngxs/store": "3.8.2",
     "@popperjs/core": "^2.11.8",
-    "bcrypt": "^5.1.1",
+    "bcrypt": "^6.0.0",
     "bootstrap": "^4.6.2",
     "core-js": "^3.17.3",
     "file-saver": "^2.0.5",
