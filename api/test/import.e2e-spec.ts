@@ -318,6 +318,194 @@ describe('ImportController (e2e)', () => {
       });
   });
 
+  describe('overwrite option', () => {
+    let termEmptyId: string;
+    let termMissingId: string;
+    let mixedFile: string;
+
+    const importMixed = (query: string) =>
+      request(app.getHttpServer())
+        .post(`/api/v1/projects/${testProject.id}/imports?locale=de_DE&format=jsonflat${query}`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .attach('file', Buffer.from(mixedFile), 'file');
+
+    const germanValues = async () => {
+      const res = await request(app.getHttpServer())
+        .get(`/api/v1/projects/${testProject.id}/translations/de_DE`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .expect(200);
+      return new Map<string, string>(res.body.data.map(t => [t.termId, t.value]));
+    };
+
+    const historyOf = async (termId: string) => {
+      const res = await request(app.getHttpServer())
+        .get(`/api/v1/projects/${testProject.id}/translations/de_DE/history?termId=${termId}`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .expect(200);
+      return res.body.data.map(entry => [entry.revision, entry.previousValue, entry.value]);
+    };
+
+    beforeEach(async () => {
+      // term.empty has an empty translation in de_DE, term.missing none; term.one and term.two are filled
+      termEmptyId = (
+        await request(app.getHttpServer())
+          .post(`/api/v1/projects/${testProject.id}/terms`)
+          .set('Authorization', `Bearer ${testingUser.accessToken}`)
+          .send({ value: 'term.empty' })
+          .expect(201)
+      ).body.data.id;
+      await request(app.getHttpServer())
+        .patch(`/api/v1/projects/${testProject.id}/translations/de_DE`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .send({ termId: termEmptyId, value: '' })
+        .expect(200);
+      termMissingId = (
+        await request(app.getHttpServer())
+          .post(`/api/v1/projects/${testProject.id}/terms`)
+          .set('Authorization', `Bearer ${testingUser.accessToken}`)
+          .send({ value: 'term.missing' })
+          .expect(201)
+      ).body.data.id;
+
+      mixedFile = (await jsonFlatExporter({
+        translations: [
+          { term: 'term.one', translation: 'EINS' },
+          { term: 'term.two', translation: 'ZWEI' },
+          { term: 'term.empty', translation: 'leer' },
+          { term: 'term.missing', translation: 'fehlt' },
+          { term: 'term.new', translation: 'neu' },
+        ],
+      })) as string;
+    });
+
+    it('keeps filled translations and fills the empty, missing and new ones when overwrite is false', async () => {
+      await importMixed('&overwrite=false')
+        .expect(200)
+        .expect({
+          data: {
+            terms: { added: 1, skipped: 4 },
+            translations: { upserted: 3 },
+          },
+        });
+
+      const values = await germanValues();
+      expect(values.get(termOneId)).toBe('eins');
+      expect(values.get(termTwoId)).toBe('zwei');
+      expect(values.get(termEmptyId)).toBe('leer');
+      expect(values.get(termMissingId)).toBe('fehlt');
+      expect([...values.values()]).toContain('neu');
+      expect(values.size).toBe(5);
+
+      // The kept translations got no history entry; the filled ones got their first
+      expect(await historyOf(termOneId)).toEqual([[1, '', 'eins']]);
+      expect(await historyOf(termTwoId)).toEqual([[1, '', 'zwei']]);
+      expect(await historyOf(termMissingId)).toEqual([[1, '', 'fehlt']]);
+    });
+
+    it('replaces filled translations when overwrite is absent or true', async () => {
+      await importMixed('')
+        .expect(200)
+        .expect({
+          data: {
+            terms: { added: 1, skipped: 4 },
+            translations: { upserted: 5 },
+          },
+        });
+
+      let values = await germanValues();
+      expect(values.get(termOneId)).toBe('EINS');
+      expect(values.get(termTwoId)).toBe('ZWEI');
+      expect(values.get(termEmptyId)).toBe('leer');
+      expect(values.get(termMissingId)).toBe('fehlt');
+      expect(await historyOf(termOneId)).toHaveLength(2);
+
+      // Back to the stored values, then the same file with an explicit true
+      await request(app.getHttpServer())
+        .patch(`/api/v1/projects/${testProject.id}/translations/de_DE`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .send({ termId: termOneId, value: 'eins' })
+        .expect(200);
+
+      await importMixed('&overwrite=true').expect(200);
+      values = await germanValues();
+      expect(values.get(termOneId)).toBe('EINS');
+    });
+
+    it('refuses an overwrite value that is not true or false, and imports nothing', async () => {
+      await importMixed('&overwrite=maybe').expect(400);
+
+      const values = await germanValues();
+      expect(values.get(termOneId)).toBe('eins');
+      expect(values.size).toBe(4);
+    });
+
+    describe('labels set on a single translation', () => {
+      const germanLabels = async () => {
+        const res = await request(app.getHttpServer())
+          .get(`/api/v1/projects/${testProject.id}/translations/de_DE`)
+          .set('Authorization', `Bearer ${testingUser.accessToken}`)
+          .expect(200);
+        return new Map<string, string[]>(res.body.data.map(t => [t.termId, t.labels.map(label => label.value).sort()]));
+      };
+
+      beforeEach(async () => {
+        const createLabel = async (value: string): Promise<string> =>
+          (
+            await request(app.getHttpServer())
+              .post(`/api/v1/projects/${testProject.id}/labels`)
+              .set('Authorization', `Bearer ${testingUser.accessToken}`)
+              .send({ value, color: '#202020' })
+              .expect(201)
+          ).body.data.id;
+        const todoId = await createLabel('todo');
+        const needsReviewId = await createLabel('needs-review');
+
+        // todo is a label of the term term.one, and so of its translations; needs-review is a label of the German
+        // translations of term.one (filled) and term.empty (empty) only, not of their terms
+        await request(app.getHttpServer())
+          .post(`/api/v1/projects/${testProject.id}/labels/${todoId}/terms/${termOneId}`)
+          .set('Authorization', `Bearer ${testingUser.accessToken}`)
+          .expect(201);
+        for (const termId of [termOneId, termEmptyId]) {
+          await request(app.getHttpServer())
+            .post(`/api/v1/projects/${testProject.id}/labels/${needsReviewId}/terms/${termId}/translations/de_DE`)
+            .set('Authorization', `Bearer ${testingUser.accessToken}`)
+            .expect(201);
+        }
+
+        const labels = await germanLabels();
+        expect(labels.get(termOneId)).toEqual(['needs-review', 'todo']);
+        expect(labels.get(termEmptyId)).toEqual(['needs-review']);
+      });
+
+      it('keeps them when an import replaces the translations', async () => {
+        await importMixed('').expect(200);
+
+        const values = await germanValues();
+        expect(values.get(termOneId)).toBe('EINS');
+        expect(values.get(termEmptyId)).toBe('leer');
+
+        const labels = await germanLabels();
+        expect(labels.get(termOneId)).toEqual(['needs-review', 'todo']);
+        expect(labels.get(termEmptyId)).toEqual(['needs-review']);
+        expect(labels.get(termTwoId)).toEqual([]);
+        expect(labels.get(termMissingId)).toEqual([]);
+      });
+
+      it('keeps them when an import with overwrite=false fills an empty translation', async () => {
+        await importMixed('&overwrite=false').expect(200);
+
+        const values = await germanValues();
+        expect(values.get(termOneId)).toBe('eins');
+        expect(values.get(termEmptyId)).toBe('leer');
+
+        const labels = await germanLabels();
+        expect(labels.get(termEmptyId)).toEqual(['needs-review']);
+        expect(labels.get(termOneId)).toEqual(['needs-review', 'todo']);
+      });
+    });
+  });
+
   it('/api/v1/projects/:projectId/imports (POST) should fail import if would exceed plan limits', async () => {
     await request(app.getHttpServer())
       .post(`/api/v1/projects/${testProject.id}/imports?locale=es_MX&format=jsonflat`)
@@ -385,6 +573,186 @@ describe('ImportController (e2e)', () => {
         const localeCodes = res.body.data.map(t => t.locale.code);
         expect(localeCodes).toContainEqual('de_DE');
         expect(localeCodes).toContainEqual('fr');
+      });
+  });
+
+  it('/api/v1/projects/:projectId/imports (POST) should not count an existing locale again when importing new terms into it', async () => {
+    const project = await createTestProject(app, testingUser);
+    const sixtyTerms = (await jsonFlatExporter({
+      translations: new Array(60).fill(0).map((_, index) => ({ term: `sixty.${index}`, translation: `value ${index}` })),
+    })) as string;
+
+    await request(app.getHttpServer())
+      .post(`/api/v1/projects/${project.id}/translations`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .send({ code: 'de_DE' })
+      .expect(201);
+
+    // One locale and 60 strings in total, within the limit of 100
+    await request(app.getHttpServer())
+      .post(`/api/v1/projects/${project.id}/imports?locale=de_DE&format=jsonflat`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .attach('file', Buffer.from(sixtyTerms), 'file')
+      .expect(200)
+      .expect({
+        data: {
+          terms: { added: 60, skipped: 0 },
+          translations: { upserted: 60 },
+        },
+      });
+  });
+
+  it('/api/v1/projects/:projectId/imports (POST) should count a locale created by the import once', async () => {
+    const project = await createTestProject(app, testingUser);
+    const fortyTerms = (await jsonFlatExporter({
+      translations: new Array(40).fill(0).map((_, index) => ({ term: `forty.${index}`, translation: `value ${index}` })),
+    })) as string;
+
+    await request(app.getHttpServer())
+      .post(`/api/v1/projects/${project.id}/imports?locale=de_DE&format=jsonflat`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .attach('file', Buffer.from(fortyTerms), 'file')
+      .expect(200);
+
+    // The same 40 terms into a new locale: two locales and 40 terms are 80 strings, within the limit of 100
+    await request(app.getHttpServer())
+      .post(`/api/v1/projects/${project.id}/imports?locale=fr&format=jsonflat`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .attach('file', Buffer.from(fortyTerms), 'file')
+      .expect(200)
+      .expect({
+        data: {
+          terms: { added: 0, skipped: 40 },
+          translations: { upserted: 40 },
+        },
+      });
+  });
+
+  it('/api/v1/projects/:projectId/imports (POST) should refuse an import that goes one string over the plan limit', async () => {
+    const project = await createTestProject(app, testingUser);
+    const hundredTerms = (await jsonFlatExporter({
+      translations: new Array(100).fill(0).map((_, index) => ({ term: `hundred.${index}`, translation: `value ${index}` })),
+    })) as string;
+    const oneMoreTerm = (await jsonFlatExporter({ translations: [{ term: 'one.more', translation: 'value' }] })) as string;
+
+    await request(app.getHttpServer())
+      .post(`/api/v1/projects/${project.id}/translations`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .send({ code: 'de_DE' })
+      .expect(201);
+
+    // One locale and 100 terms are exactly the limit of 100
+    await request(app.getHttpServer())
+      .post(`/api/v1/projects/${project.id}/imports?locale=de_DE&format=jsonflat`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .attach('file', Buffer.from(hundredTerms), 'file')
+      .expect(200);
+
+    // One more term would make 101 strings
+    await request(app.getHttpServer())
+      .post(`/api/v1/projects/${project.id}/imports?locale=de_DE&format=jsonflat`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .attach('file', Buffer.from(oneMoreTerm), 'file')
+      .expect(402);
+
+    await request(app.getHttpServer())
+      .get(`/api/v1/projects/${project.id}/terms`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .expect(200)
+      .expect(res => {
+        expect(res.body.data).toHaveLength(100);
+      });
+  });
+
+  it('/api/v1/projects/:projectId/imports (POST) should count the locale an import creates against the plan limit', async () => {
+    const project = await createTestProject(app, testingUser);
+    const fortyTerms = (await jsonFlatExporter({
+      translations: new Array(40).fill(0).map((_, index) => ({ term: `forty.${index}`, translation: `value ${index}` })),
+    })) as string;
+    const elevenNewTerms = (await jsonFlatExporter({
+      translations: new Array(11).fill(0).map((_, index) => ({ term: `eleven.${index}`, translation: `value ${index}` })),
+    })) as string;
+
+    await request(app.getHttpServer())
+      .post(`/api/v1/projects/${project.id}/imports?locale=de_DE&format=jsonflat`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .attach('file', Buffer.from(fortyTerms), 'file')
+      .expect(200);
+
+    // A new locale and 11 new terms: two locales and 51 terms are 102 strings, over the limit of 100
+    await request(app.getHttpServer())
+      .post(`/api/v1/projects/${project.id}/imports?locale=fr&format=jsonflat`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .attach('file', Buffer.from(elevenNewTerms), 'file')
+      .expect(402);
+
+    // The refused import kept nothing: no fr locale and still 40 terms
+    await request(app.getHttpServer())
+      .get(`/api/v1/projects/${project.id}/translations`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .expect(200)
+      .expect(res => {
+        expect(res.body.data.map(t => t.locale.code)).toEqual(['de_DE']);
+      });
+
+    await request(app.getHttpServer())
+      .get(`/api/v1/projects/${project.id}/terms`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .expect(200)
+      .expect(res => {
+        expect(res.body.data).toHaveLength(40);
+      });
+  });
+
+  it('/api/v1/projects/:projectId/imports (POST) should import the units of every XLIFF group without an id', async () => {
+    const xliff = `<?xml version="1.0" encoding="UTF-8" ?>
+      <xliff version="1.2" xmlns="urn:oasis:names:tc:xliff:document:1.2">
+        <file source-language="en" target-language="de" datatype="plaintext" original="ng2.template">
+          <body>
+            <group resname="g1">
+              <trans-unit id="group.a">
+                <source>Open</source>
+                <target>Öffnen</target>
+              </trans-unit>
+            </group>
+            <group resname="g2">
+              <trans-unit id="group.b">
+                <source>Close</source>
+                <target>Schließen</target>
+              </trans-unit>
+            </group>
+          </body>
+        </file>
+      </xliff>`;
+
+    await request(app.getHttpServer())
+      .post(`/api/v1/projects/${testProject.id}/imports?locale=de_DE&format=xliff12`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .attach('file', Buffer.from(xliff), 'file')
+      .expect(200)
+      .expect({
+        data: {
+          terms: { added: 2, skipped: 0 },
+          translations: { upserted: 2 },
+        },
+      });
+
+    const terms = await request(app.getHttpServer())
+      .get(`/api/v1/projects/${testProject.id}/terms`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .expect(200);
+    const termIds = new Map<string, string>(terms.body.data.map(term => [term.value, term.id]));
+    expect(termIds.has('group.a')).toBe(true);
+    expect(termIds.has('group.b')).toBe(true);
+
+    await request(app.getHttpServer())
+      .get(`/api/v1/projects/${testProject.id}/translations/de_DE`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .expect(200)
+      .expect(res => {
+        const values = res.body.data.map(translation => ({ termId: translation.termId, value: translation.value }));
+        expect(values).toContainEqual({ termId: termIds.get('group.a'), value: 'Öffnen' });
+        expect(values).toContainEqual({ termId: termIds.get('group.b'), value: 'Schließen' });
       });
   });
 

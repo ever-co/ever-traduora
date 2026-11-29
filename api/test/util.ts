@@ -4,7 +4,9 @@ import * as request from 'supertest';
 import { Connection } from 'typeorm';
 import { addPipesAndFilters, AppModule } from '../src/app.module';
 import { ProjectRole } from '../src/entity/project-user.entity';
+import { User } from '../src/entity/user.entity';
 import { ExpressAdapter, NestExpressApplication } from '@nestjs/platform-express';
+import { currentLegalDocuments } from '../src/accounts/legal-documents';
 
 export interface TestingUser {
   id: string;
@@ -27,17 +29,34 @@ export interface TestingProjectClient {
   accessToken: string;
 }
 
-export async function signupTestUser(app: INestApplication, email: string = 'e2e@test.com'): Promise<TestingUser> {
+/**
+ * The versions of the terms of service and privacy policy in force, as a sign-up form sends them back (SaaS mode
+ * requires them; elsewhere they are ignored).
+ */
+export function currentTerms(): { termsVersion?: string; privacyVersion?: string } {
+  const documents = currentLegalDocuments();
+  return documents ? { termsVersion: documents.terms.version, privacyVersion: documents.privacy.version } : {};
+}
+
+/**
+ * Signs up a user, with the current terms accepted. Their email counts as verified unless `verifyEmail` is false, as if
+ * they had opened the link from the welcome email, so that invites add them to projects directly.
+ */
+export async function signupTestUser(app: INestApplication, email: string = 'e2e@test.com', verifyEmail = true): Promise<TestingUser> {
   const res = await request(app.getHttpServer())
     .post('/api/v1/auth/signup')
     .send({
       name: `End to End Tester (${email})`,
       email,
       password: 'mysupersecretpassword',
+      ...currentTerms(),
     });
   const result = res.body.data as TestingUser;
   if (!result.id || !result.name || !result.email || !result.accessToken) {
     throw new Error('Malformed signup user response! Maybe fields need updating?');
+  }
+  if (verifyEmail) {
+    await app.get(Connection).getRepository(User).update({ id: result.id }, { emailVerified: true });
   }
   return result;
 }
@@ -132,6 +151,29 @@ export async function createAndMigrateApp(): Promise<INestApplication> {
   }
 
   // Return the initialized application
+  return app;
+}
+
+/**
+ * Like {@link createAndMigrateApp}, with some providers replaced by fixed values (for instance a module's clock or its
+ * HTTP client), so that a test controls what they do.
+ */
+export async function createAndMigrateAppWith(overrides: Array<{ provide: any; useValue: any }>): Promise<INestApplication> {
+  let builder = Test.createTestingModule({ imports: [AppModule] });
+  for (const override of overrides) {
+    builder = builder.overrideProvider(override.provide).useValue(override.useValue);
+  }
+  const moduleFixture = await builder.compile();
+  const app = moduleFixture.createNestApplication<NestExpressApplication>(new ExpressAdapter());
+  addPipesAndFilters(app);
+  await app.init();
+  const connection = app.get(Connection);
+  try {
+    await connection.dropDatabase();
+    await connection.runMigrations();
+  } catch (error) {
+    console.error('Error occurred while dropping database or running migrations:', error);
+  }
   return app;
 }
 
