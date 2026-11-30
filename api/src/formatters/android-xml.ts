@@ -87,14 +87,32 @@ function stringContent(nodes: xmlJs.Element[]): string {
   return nodes.map(node => (node.type === 'text' ? String(node.text) : markup(node))).join('');
 }
 
-/** An inline tag written back as markup, with the text in it escaped: <b>&amp;amp;</b> stays <b>&amp;amp;</b> */
+/**
+ * An inline tag written back as markup, with the text in it escaped: <b>&amp;amp;</b> stays <b>&amp;amp;</b>. The
+ * attribute values of the tag and of the tags nested in it are escaped too, as the parser has decoded their entities:
+ * <a href="?a=1&amp;b=2"> stays <a href="?a=1&amp;b=2">
+ */
 function markup(node: xmlJs.Element): string {
   const texts = xmlTexts();
   const withPlaceholders = (element: xmlJs.Element): xmlJs.Element =>
     element.type === 'text'
       ? { ...element, text: texts.text(String(element.text)) }
-      : { ...element, elements: element.elements && element.elements.map(withPlaceholders) };
+      : {
+          ...element,
+          attributes: element.attributes && escapeAttributes(element.attributes),
+          elements: element.elements && element.elements.map(withPlaceholders),
+        };
   return xmlJs.js2xml({ elements: [withPlaceholders(node)] }, { textFn: texts.textFn });
+}
+
+/** Attribute values escaped by escapeXmlAttribute; the double quote is left to xml-js, which writes it as &quot; */
+function escapeAttributes(attributes: xmlJs.Attributes): xmlJs.Attributes {
+  const escaped: xmlJs.Attributes = {};
+  for (const name of Object.keys(attributes)) {
+    const value = attributes[name];
+    escaped[name] = value === undefined || value === null ? value : escapeXmlAttribute(String(value));
+  }
+  return escaped;
 }
 
 function unescape(str: string): string {

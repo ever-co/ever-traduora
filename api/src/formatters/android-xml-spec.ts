@@ -120,3 +120,33 @@ test('should keep an escaped "&amp;" inside an inline tag when parsing', async (
   const result = await androidXmlParser('<?xml version="1.0" encoding="utf-8"?><resources><string name="b"><b>&amp;amp;</b></string></resources>');
   expect(result.translations).toEqual([{ term: 'b', translation: '<b>&amp;amp;</b>' }]);
 });
+
+describe('entities in the attributes of an inline tag', () => {
+  const parseString = async (value: string) =>
+    (await androidXmlParser(`<?xml version="1.0" encoding="utf-8"?><resources><string name="s">${value}</string></resources>`)).translations;
+
+  test('should keep "&amp;" in an attribute, so the value stays well-formed XML', async () => {
+    const value = 'Go <a href="?a=1&amp;b=2">here</a>';
+    expect(await parseString(value)).toEqual([{ term: 's', translation: value }]);
+  });
+
+  test('should keep an escaped entity in an attribute escaped, so it does not become markup', async () => {
+    const value = '<b title="&amp;lt;b&amp;gt;">x</b>';
+    expect(await parseString(value)).toEqual([{ term: 's', translation: value }]);
+  });
+
+  test('should keep "&lt;" and "&gt;" in an attribute', async () => {
+    const value = '<b title="a &lt; b &gt; c">x</b>';
+    expect(await parseString(value)).toEqual([{ term: 's', translation: value }]);
+  });
+
+  test('should escape a double quote in an attribute once', async () => {
+    const value = '<b title="say &quot;hi&quot;">x</b>';
+    expect(await parseString(value)).toEqual([{ term: 's', translation: value }]);
+  });
+
+  test('should escape the attributes of a tag nested in an inline tag', async () => {
+    const value = '<b>Go <a href="?a=1&amp;b=2" title="&amp;lt;i&amp;gt;">here</a></b>';
+    expect(await parseString(value)).toEqual([{ term: 's', translation: value }]);
+  });
+});
