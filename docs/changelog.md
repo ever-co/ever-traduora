@@ -8,6 +8,20 @@ To download the source code for each release, check out [GitHub](https://github.
 
 ## next
 
+- Organizations: every project and every account now belongs to an organization. The upgrade puts every existing
+  project and user into one default organization (`TR_DEFAULT_ORGANIZATION_NAME`, "My organization" by default): the
+  account with `TR_ADMIN_EMAIL` becomes its owner (else the earliest project admin, else the earliest account),
+  everyone else a member, and nobody gets access to a project they could not open before. With `TR_SAAS_ENABLED` unset,
+  the default, the web app shows no organization and works as before. `TR_SAAS_ENABLED=true` is the hosted,
+  multi-tenant mode of app.traduora.co: an organization per sign-up, plans with seat and string limits, e-mail
+  confirmation, terms acceptance, and a bot check once the Turnstile keys are set. See [Configuration](configuration.md)
+
+- Security headers on every install: a Content-Security-Policy that allows the app itself and Google Fonts (and
+  Cloudflare Turnstile and the Ever ID issuer when they are configured), HSTS when `TR_VIRTUAL_HOST` is https, and
+  helmet's other headers. A browser now refuses to show Traduora in a frame of another site, and refuses scripts that a
+  proxy injects into its pages. `TR_CORS_ORIGINS` limits CORS to a list of origins, and `TR_TRUST_PROXY` lets the rate
+  limits see each visitor's own address behind a reverse proxy
+
 - [PR-555:](https://github.com/ever-co/ever-traduora/pull/555) Fix slow flat exports (JSON flat, YAML flat, properties, strings, gettext) for projects with many terms (thanks @joelsoedito)
 
 - SQLite: deleting a term or a locale deletes its translations again. Since two old migrations rebuilt the translation
