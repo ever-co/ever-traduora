@@ -14,12 +14,6 @@ To download the source code for each release, check out [GitHub](https://github.
   tag was already kept escaped. `&`, `<` and `>` in an attribute are written as `&amp;`, `&lt;` and `&gt;`, also in a
   tag nested in another one, and `"` as `&quot;`
 
-- Export API: `GET /api/v1/projects/:projectId/exports` takes an optional `labelId` and then exports only the terms
-  that carry that label, so a build or CI job can fetch the strings of one feature instead of the whole project. It
-  combines with `untranslated` and `fallbackLocale` (the fallback locale does not bring back terms the label left
-  out). A `labelId` that is not a label id answers 400, and one that is not a label of the project answers 404.
-  Without `labelId` the export is the same as before
-
 ## 0.25.0
 
 Released 2026-11-30.
@@ -37,6 +31,12 @@ Released 2026-11-30.
   helmet's other headers. A browser now refuses to show Traduora in a frame of another site, and refuses scripts that a
   proxy injects into its pages. `TR_CORS_ORIGINS` limits CORS to a list of origins, and `TR_TRUST_PROXY` lets the rate
   limits see each visitor's own address behind a reverse proxy
+
+- Export API: `GET /api/v1/projects/:projectId/exports` takes an optional `labelId` and then exports only the terms
+  that carry that label, so a build or CI job can fetch the strings of one feature instead of the whole project. It
+  combines with `untranslated` and `fallbackLocale` (the fallback locale does not bring back terms the label left
+  out). A `labelId` that is not a label id answers 400, and one that is not a label of the project answers 404.
+  Without `labelId` the export is the same as before
 
 - [PR-555:](https://github.com/ever-co/ever-traduora/pull/555) Fix slow flat exports (JSON flat, YAML flat, properties, strings, gettext) for projects with many terms (thanks @joelsoedito)
 
