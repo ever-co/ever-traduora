@@ -1,5 +1,15 @@
 import { ArgumentsHost, Catch, ExceptionFilter } from '@nestjs/common';
-import { AuthProviderException, EverPlatformException, FormatCannotHoldTermsException, PublishedPasswordException } from '../errors';
+import {
+  AccessUndeclaredException,
+  AccountException,
+  AuthProviderException,
+  EverPlatformException,
+  FormatCannotHoldTermsException,
+  MalformedImportException,
+  OrganizationException,
+  PlanLimitException,
+  PublishedPasswordException,
+} from '../errors';
 import { isTransientDatabaseError } from '../utils/database-locks';
 
 @Catch()
@@ -18,17 +28,35 @@ export class CustomExceptionFilter implements ExceptionFilter {
           ...(exception.details ? { details: exception.details } : {}),
         },
       });
-    } else if (exception instanceof EverPlatformException) {
-      // Answers of the optional Ever Platform routes keep their status and code
+    } else if (
+      exception instanceof EverPlatformException ||
+      exception instanceof OrganizationException ||
+      exception instanceof AccountException ||
+      exception instanceof AccessUndeclaredException
+    ) {
+      // Answers of the optional Ever Platform routes, of the organizations and about the caller's account keep their
+      // status and code
       response.status(exception.getStatus()).json({
         error: {
           code: exception.code,
           message: exception.message,
         },
       });
-    } else if (exception instanceof FormatCannotHoldTermsException) {
-      // The message names the terms the export format cannot hold. Checked before the database errors below: some of them
-      // are recognized by their message, which a term name could repeat.
+    } else if (exception instanceof PlanLimitException) {
+      // A plan limit of the organization: what it allows, what is used, and the plan, for the upgrade message
+      response.status(402).json({
+        error: {
+          code: exception.code,
+          message: exception.message,
+          resource: exception.resource,
+          limit: exception.limit,
+          // Only for a caller who may read the organization's usage (owner, admin)
+          ...(exception.used === undefined ? {} : { used: exception.used, plan: exception.plan }),
+        },
+      });
+    } else if (exception instanceof FormatCannotHoldTermsException || exception instanceof MalformedImportException) {
+      // The message names the terms the export format cannot hold, or the part of an import file the parser cannot read.
+      // Checked before the database errors below: some of them are recognized by their message, which a term name could repeat.
       response.status(400).json({
         error: {
           code: 'BadRequest',

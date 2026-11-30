@@ -5,6 +5,7 @@
 [![GitHub License](https://img.shields.io/badge/license-AGPL-v3.svg)](https://raw.githubusercontent.com/ever-co/ever-traduora/master/LICENSE)
 [![Docker Pulls](https://img.shields.io/docker/pulls/traduora/traduora)](https://hub.docker.com/r/traduora/traduora)
 [![Get help on Codementor](https://cdn.codementor.io/badges/get_help_github.svg)](https://www.codementor.io/evereq?utm_source=github&utm_medium=button&utm_term=evereq&utm_campaign=github)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://makeapullrequest.com)
 
 ## 💡 What's New
 
@@ -62,7 +63,11 @@ Please check out the [configuration](https://docs.traduora.co/docs/configuration
 
 Please check [deployment](https://docs.traduora.co/docs/deployment) documents for more information on deploying Traduora.
 
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/template/traduora)
+
 [![Deploy on Elestio](https://elest.io/images/logos/deploy-to-elestio-btn.png)](https://elest.io/open-source/traduora)
+
+[![Deploy to ZopDay](https://zop.dev/deploytozopday-inkhard.svg)](https://zop.dev/zopday/app/deploy?image=everco/ever-traduora&port=8080&name=traduora&utm_source=github&utm_medium=one_click&utm_content=ever-traduora)
 
 ### 👤 Default Admin User
 
@@ -177,6 +182,7 @@ We think it's great that you'd like to contribute to Traduora.
 - Please give us :star: on Github, it **helps**!
 - You are more than welcome to submit feature requests in the [separate repo](https://github.com/ever-co/feature-requests/issues).
 - Pull requests are always welcome! Please base pull requests against the _develop_ branch and follow the [contribution guidelines](https://docs.traduora.co/docs/contributing).
+- Check our [good first issues](https://github.com/ever-co/ever-traduora/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) to get started easily.
 
 ## 💪 Thanks to our Contributors
 

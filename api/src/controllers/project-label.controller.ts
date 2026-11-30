@@ -1,8 +1,8 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
-import { AuthGuard } from '@nestjs/passport';
+import { Body, Controller, Delete, Get, HttpCode, HttpStatus, NotFoundException, Param, Patch, Post, Req } from '@nestjs/common';
 import { ApiOAuth2, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import * as _ from 'lodash';
+import { EntityManager, Repository } from 'typeorm';
 import { ProjectAction } from '../domain/actions';
 import { AddLabelRequest, ProjectLabelResponse, UpdateLabelRequest } from '../domain/http';
 import { ProjectLocale } from '../entity/project-locale.entity';
@@ -10,9 +10,19 @@ import { Label } from '../entity/label.entity';
 import { Term } from '../entity/term.entity';
 import { Translation } from '../entity/translation.entity';
 import AuthorizationService from '../services/authorization.service';
+import { isUniqueViolation } from '../services/ever-id-session.service';
+import {
+  lockProjectForShare,
+  lockTerm,
+  readCommittedTransaction,
+  translationEditLockKey,
+  withEditLock,
+  withTermLabelEditLock,
+} from '../utils/database-locks';
+import { DbType, isDbType } from '../utils/database-type-helper';
+import { Access } from '../access/access.decorator';
 
 @Controller('api/v1/projects/:projectId/labels')
-@UseGuards(AuthGuard())
 @ApiOAuth2([])
 @ApiTags('Project Labels')
 export default class ProjectLabelController {
@@ -24,6 +34,7 @@ export default class ProjectLabelController {
     @InjectRepository(Translation) private translationsRepo: Repository<Translation>,
   ) {}
 
+  @Access('project:ViewLabel')
   @Get()
   @ApiOperation({ summary: `List a project's labels` })
   @ApiResponse({ status: HttpStatus.OK, description: 'Success', type: ProjectLabelResponse })
@@ -46,6 +57,7 @@ export default class ProjectLabelController {
     };
   }
 
+  @Access('project:AddLabel')
   @Post()
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Add a new project label' })
@@ -75,6 +87,7 @@ export default class ProjectLabelController {
     };
   }
 
+  @Access('project:EditLabel')
   @Patch(':labelId')
   @ApiOperation({ summary: `Update a project's label` })
   @ApiResponse({ status: HttpStatus.OK, description: 'Updated', type: ProjectLabelResponse })
@@ -97,6 +110,7 @@ export default class ProjectLabelController {
     };
   }
 
+  @Access('project:DeleteLabel')
   @Delete(':labelId')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: `Remove a project's label`, description: `Removes a project's label and removes it from all attached translations too` })
@@ -111,6 +125,7 @@ export default class ProjectLabelController {
     await this.labelRepo.remove(label);
   }
 
+  @Access('project:EditLabel')
   @Post(':labelId/terms/:termId')
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Label a project term' })
@@ -123,21 +138,45 @@ export default class ProjectLabelController {
     const membership = await this.auth.authorizeProjectAction(user, projectId, ProjectAction.EditLabel);
 
     const label = await this.labelRepo.findOneOrFail({ where: { id: labelId, project: { id: membership.project.id } } });
-    const term = await this.termsRepo.findOneOrFail({ where: { id: termId, project: { id: membership.project.id } }, relations: ['labels'] });
+    const term = await this.termsRepo.findOneOrFail({ where: { id: termId, project: { id: membership.project.id } } });
 
-    term.labels.push(label);
+    // Only the rows of this label are written, never the whole set of labels: a label that another request adds to or
+    // removes from the term or one of its translations meanwhile stays as that request left it. The project is locked for
+    // share first, so this waits for an import or a new locale that is adding translations of the term to commit, and
+    // labels those too; one that starts later waits for this and reads the term with the label. The term is locked next,
+    // so this also waits for a first save of a translation's value, or a label that adds a translation, to commit (they
+    // lock the term for share, then read its labels) and labels that translation too; one that starts later waits for
+    // this and copies the label. On SQLite, which takes no row locks, this waits for those on their edit lock instead.
+    await withTermLabelEditLock(() =>
+      readCommittedTransaction(this.termsRepo.manager, async entityManager => {
+        await lockProjectForShare(entityManager, membership.project.id);
+        await lockTerm(entityManager, term.id);
 
-    await this.termsRepo.save(term);
+        try {
+          // In a savepoint of its own: on Postgres a failed statement ends the transaction
+          await entityManager.transaction(savepoint => savepoint.createQueryBuilder().relation(Term, 'labels').of(term.id).add(label.id));
+        } catch (error) {
+          // The term has the label already, or another request added it meanwhile
+          if (!isUniqueViolation(error)) {
+            throw error;
+          }
+        }
 
-    const translations = await this.translationsRepo.find({ where: { termId: term.id }, relations: ['labels'] });
-
-    translations.forEach(t => {
-      t.labels.push(label);
-    });
-
-    await this.translationsRepo.save(translations);
+        const translations = await entityManager.find(Translation, {
+          select: { termId: true, projectLocaleId: true, labels: { id: true } },
+          relations: { labels: true },
+          where: { termId: term.id },
+        });
+        await this.addLabelToTranslations(
+          entityManager,
+          label,
+          translations.filter(translation => !translation.labels.some(l => l.id === label.id)),
+        );
+      }),
+    );
   }
 
+  @Access('project:EditLabel')
   @Delete(':labelId/terms/:termId')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Unlabel a project term' })
@@ -150,16 +189,19 @@ export default class ProjectLabelController {
     const membership = await this.auth.authorizeProjectAction(user, projectId, ProjectAction.EditLabel);
 
     const label = await this.labelRepo.findOneOrFail({ where: { id: labelId, project: { id: membership.project.id } } });
-    const term = await this.termsRepo.findOneOrFail({ where: { id: termId, project: { id: membership.project.id } }, relations: ['labels'] });
+    const term = await this.termsRepo.findOneOrFail({ where: { id: termId, project: { id: membership.project.id } } });
 
-    term.labels = term.labels.filter(t => t.id !== label.id);
-
-    await this.termsRepo.save(term);
+    // Removes this label alone: a label that another request added meanwhile stays
+    await this.termsRepo.createQueryBuilder().relation(Term, 'labels').of(term.id).remove(label.id);
   }
 
+  @Access('project:EditLabel')
   @Post(':labelId/terms/:termId/translations/:localeCode')
   @HttpCode(HttpStatus.CREATED)
-  @ApiOperation({ summary: 'Label a project term translation' })
+  @ApiOperation({
+    summary: 'Label a project term translation',
+    description: 'Adds the translation, empty and with the labels of the term, when the term has none in this locale yet',
+  })
   @ApiResponse({ status: HttpStatus.CREATED, description: 'Created' })
   @ApiResponse({ status: HttpStatus.BAD_REQUEST, description: 'Bad request' })
   @ApiResponse({ status: HttpStatus.NOT_FOUND, description: 'Project, term or label not found' })
@@ -175,6 +217,7 @@ export default class ProjectLabelController {
     const membership = await this.auth.authorizeProjectAction(user, projectId, ProjectAction.EditLabel);
 
     const label = await this.labelRepo.findOneOrFail({ where: { id: labelId, project: { id: membership.project.id } } });
+    const term = await this.termsRepo.findOneOrFail({ where: { id: termId, project: { id: membership.project.id } } });
 
     const projectLocale = await this.projectLocaleRepo.findOneOrFail({
       where: {
@@ -187,16 +230,62 @@ export default class ProjectLabelController {
       },
     });
 
-    const translation = await this.translationsRepo.findOneOrFail({
-      where: { termId: termId, projectLocale: { id: projectLocale.id } },
-      relations: ['labels'],
-    });
+    const where = { termId: term.id, projectLocaleId: projectLocale.id };
+    let translation = await this.translationsRepo.findOne({ where, relations: ['labels'] });
 
-    translation.labels.push(label);
+    // An import adds translations to the imported locale only, so a term it added has none in the other locales yet.
+    // The translation is inserted, never saved over: one that another request added meanwhile keeps its value and labels.
+    // It is inserted under the edit lock of the translation, as a first save of its value adds it: the two never
+    // interleave, so such a save neither fails on the row added here nor drops the label from it.
+    if (!translation) {
+      const added = await withEditLock(translationEditLockKey(projectLocale.id, term.id), async () => {
+        if (await this.translationsRepo.findOne({ where })) {
+          return false;
+        }
+        try {
+          await readCommittedTransaction(this.translationsRepo.manager, async entityManager => {
+            // The term is locked for share before its labels are read: a label added to it before is read here, and the
+            // request of one added later waits for this to commit and then labels the translation added here (lockTerm)
+            const share = isDbType(DbType.BETTER_SQLITE3) ? {} : { lock: { mode: 'pessimistic_read' as const } };
+            if (!(await entityManager.findOne(Term, { where: { id: term.id }, ...share }))) {
+              throw new NotFoundException('project term not found');
+            }
+            const { labels } = await entityManager.findOneOrFail(Term, { where: { id: term.id }, relations: ['labels'] });
 
-    await this.translationsRepo.save(translation);
+            await entityManager.insert(Translation, { ...where, value: '' });
+            // Copy term labels on creation
+            const labelIds = [...labels.map(l => l.id).filter(id => id !== label.id), label.id];
+            await entityManager.createQueryBuilder().relation(Translation, 'labels').of(where).add(labelIds);
+          });
+          return true;
+        } catch (error) {
+          // Another API process added it meanwhile
+          if (!isUniqueViolation(error)) {
+            throw error;
+          }
+          return false;
+        }
+      });
+      if (added) {
+        return;
+      }
+      translation = await this.translationsRepo.findOneOrFail({ where, relations: ['labels'] });
+    }
+
+    if (!translation.labels.some(l => l.id === label.id)) {
+      // Adds this label alone: a label that another request added meanwhile stays
+      try {
+        await this.translationsRepo.createQueryBuilder().relation(Translation, 'labels').of(where).add(label.id);
+      } catch (error) {
+        // Another request added the same label meanwhile
+        if (!isUniqueViolation(error)) {
+          throw error;
+        }
+      }
+    }
   }
 
+  @Access('project:EditLabel')
   @Delete(':labelId/terms/:termId/translations/:localeCode')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Unlabel a project term translation' })
@@ -225,13 +314,34 @@ export default class ProjectLabelController {
       },
     });
 
-    const translation = await this.translationsRepo.findOneOrFail({
-      where: { termId: termId, projectLocale: { id: projectLocale.id } },
-      relations: ['labels'],
+    const where = { termId: termId, projectLocaleId: projectLocale.id };
+    await this.translationsRepo.findOneOrFail({ where });
+
+    // Removes this label alone: a label that another request added meanwhile stays
+    await this.translationsRepo.createQueryBuilder().relation(Translation, 'labels').of(where).remove(label.id);
+  }
+
+  /**
+   * Adds the label to the translations with one statement (per 500 of them). The rows are only inserted, and one that
+   * already exists, as another request added it meanwhile, is skipped.
+   */
+  private async addLabelToTranslations(entityManager: EntityManager, label: Label, translations: Translation[]): Promise<void> {
+    // The join table belongs to Label.translations; its columns are named after each database's naming strategy
+    const relation = entityManager.connection.getMetadata(Translation).findRelationWithPropertyPath('labels');
+    const junction = relation.junctionEntityMetadata;
+    const labelColumns = relation.isManyToManyOwner ? junction.inverseColumns : junction.ownerColumns;
+    const translationColumns = relation.isManyToManyOwner ? junction.ownerColumns : junction.inverseColumns;
+
+    const rows = translations.map(translation => {
+      const row: Record<string, unknown> = {};
+      labelColumns.forEach(column => (row[column.databaseName] = column.referencedColumn.getEntityValue(label)));
+      translationColumns.forEach(column => (row[column.databaseName] = column.referencedColumn.getEntityValue(translation)));
+      return row;
     });
 
-    translation.labels = translation.labels.filter(t => t.id !== label.id);
-
-    await this.translationsRepo.save(translation);
+    // Within every database's limit on query parameters
+    for (const chunk of _.chunk(rows, 500)) {
+      await entityManager.createQueryBuilder().insert().into(junction.tableName).values(chunk).orIgnore().execute();
+    }
   }
 }
