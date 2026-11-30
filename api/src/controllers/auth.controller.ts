@@ -8,6 +8,7 @@ import {
   Header,
   HttpCode,
   HttpStatus,
+  Ip,
   Logger,
   NotFoundException,
   Param,
@@ -17,16 +18,18 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import { AuthGuard } from '@nestjs/passport';
 import { ApiOAuth2, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as bcrypt from 'bcrypt';
-import { IsNull, Repository } from 'typeorm';
+import { EntityManager, IsNull, Repository } from 'typeorm';
 import { Throttle } from '@nestjs/throttler';
 import { config } from '../config';
 import {
   AcceptInviteRequest,
   AcceptInviteResponse,
+  AcceptTermsRequest,
+  AcceptOrganizationInviteRequest,
+  AcceptOrganizationInviteResponse,
   AccessTokenDTO,
   AuthenticateRequest,
   ChangePasswordRequest,
@@ -69,6 +72,16 @@ import { clientSecretHash } from '../utils/client-secret-hash';
 import { DbType, isDbType } from '../utils/database-type-helper';
 import { verifyEmailUrl } from '../utils/email-verification-token';
 import { hashInviteToken } from '../utils/invite-token';
+import { ensureMember, isOpenForMembers, lockOrganization } from '../services/organization/organization-membership';
+import { seatRefusal } from '../services/organization/organization-usage';
+import { assertSaasEnabled, OrganizationService } from '../services/organization/organization.service';
+import { OrganizationInvite } from '../entity/organization-invite.entity';
+import { byCodeUnits, lockProjectsForShare, readCommittedTransaction } from '../utils/database-locks';
+import { Access } from '../access/access.decorator';
+import { acceptedTerms, requiredLegalDocuments } from '../accounts/account-policy';
+import { AttemptLimiter, HOUR_MS } from '../accounts/attempt-limiter';
+import { TurnstileService, turnstileSiteKey } from '../accounts/turnstile.service';
+import { addressBucket } from '../utils/client-address';
 
 /** The webapp sends Ever ID sign-ins with this provider slug. */
 const EVERID = 'everid';
@@ -92,14 +105,26 @@ export class AuthController {
     private authService: AuthService,
     private oidcProviders: OidcProviderService,
     private everIdSessions: EverIdSessionService,
+    private organizations: OrganizationService,
+    private turnstile: TurnstileService,
+    private attempts: AttemptLimiter,
   ) {}
 
+  @Access('public')
   @Get('providers')
   @ApiOperation({ summary: 'List available external auth providers' })
   @ApiResponse({ status: HttpStatus.OK, type: ListAuthProvidersResponse, description: 'Success' })
   @HttpCode(HttpStatus.OK)
-  async getProviders(): Promise<ServiceApiResponse<AuthProviderDTO[]>> {
+  async getProviders(): Promise<ServiceApiResponse<AuthProviderDTO[]> & { saas: boolean }> {
+    const legal = requiredLegalDocuments();
+    const turnstile = turnstileSiteKey();
     return {
+      // The web app shows organizations only in SaaS mode
+      saas: config.saasEnabled,
+      // The bot check of sign-up and forgot-password, when it is on
+      ...(turnstile ? { turnstileSiteKey: turnstile } : {}),
+      // SaaS mode: the documents a sign-up accepts (their versions are sent back with it), with where to read them
+      ...(legal ? { legal } : {}),
       data: Object.keys(config.providers).reduce((acc, provider) => {
         // An OpenID Connect provider (e.g. Ever ID) is listed once it is on and its discovery succeeded
         if (this.oidcProviders.handles(provider)) {
@@ -112,16 +137,26 @@ export class AuthController {
     };
   }
 
+  @Access('public')
   @Post('signup')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Create a new user account' })
   @ApiResponse({ status: HttpStatus.OK, type: SignupResponse, description: 'User account created' })
-  @ApiResponse({ status: HttpStatus.BAD_REQUEST, description: 'Bad request' })
+  @ApiResponse({
+    status: HttpStatus.BAD_REQUEST,
+    description: 'Bad request; turnstile_failed (bot check), terms_not_accepted (SaaS mode: the current terms versions are required)',
+  })
   @ApiResponse({ status: HttpStatus.CONFLICT, description: 'A user with this email already exists' })
   @ApiResponse({ status: HttpStatus.UNAUTHORIZED, description: 'The email has a pending invitation and the invite token is missing or invalid' })
-  async signup(@Body() payload: SignupRequest) {
+  @ApiResponse({ status: HttpStatus.TOO_MANY_REQUESTS, description: 'SaaS mode: more than TR_SIGNUPS_PER_HOUR sign-ups from this address' })
+  async signup(@Body() payload: SignupRequest, @Ip() ip: string) {
+    // The bot check first, then the terms (SaaS mode): nothing is looked up for a request that fails either. Only then
+    // is the sign-up counted against the address's limit, so refused bots cannot use up the sign-ups of a shared address
+    await this.turnstile.assertHuman(payload.turnstileToken, ip, 'signup');
+    const terms = acceptedTerms(payload);
+    await this.countSignup(ip);
     const normalizedEmail = normalizeEmail(payload.email);
-    const { inviteToken, ...signup } = payload;
+    const { inviteToken, organizationName, turnstileToken, termsVersion, privacyVersion, ...signup } = payload;
 
     // check for invite
     const invites = await this.inviteRepo.find({
@@ -133,18 +168,34 @@ export class AuthController {
     // that one invitation, by email or from the admin who sent it, so it accepts that invitation and no other.
     const tokenHash = inviteToken ? hashInviteToken(inviteToken) : undefined;
     const acceptedInvites = invites.filter(invite => invite.tokenHash && invite.tokenHash === tokenHash);
-    if (invites.length > 0 && acceptedInvites.length === 0) {
+    // Invitations to an organization (SaaS mode) work the same way
+    const organizationInvites = await this.organizations.pendingInvites(normalizedEmail);
+    const acceptedOrganizationInvites = organizationInvites.filter(invite => invite.tokenHash && invite.tokenHash === tokenHash);
+    const pendingCount = invites.length + organizationInvites.length;
+    if (pendingCount > 0 && acceptedInvites.length + acceptedOrganizationInvites.length === 0) {
       throw new UnauthorizedException('A valid invite token is required to sign up with this email.');
     }
 
     // Early exit if the user has no invitation and sign up is disabled.
-    if (invites.length === 0 && !config.signupsEnabled) {
+    if (pendingCount === 0 && !config.signupsEnabled) {
       throw new ForbiddenException('Signups are invitation based only.');
     }
 
-    const { user, isNewUser } = await this.userService.create({ grantType: GrantType.Password, ...signup });
+    // SaaS mode: without an invitation to accept, the person's own organization is made with the account
+    const accepting = acceptedInvites.length + acceptedOrganizationInvites.length > 0;
+    const { user, isNewUser } = await this.userService.create({
+      grantType: GrantType.Password,
+      ...signup,
+      ownOrganization: config.saasEnabled && !accepting ? { name: organizationName } : undefined,
+      terms,
+    });
 
     await this.acceptInvites(acceptedInvites, user);
+    await this.organizations.acceptInvites(acceptedOrganizationInvites, user);
+    if (isNewUser) {
+      // SaaS mode: the person's own organization, unless an invitation made them a member of one
+      await this.organizations.setUpNewAccount(user, organizationName);
+    }
 
     const token = this.signUserToken(user);
 
@@ -162,6 +213,14 @@ export class AuthController {
     };
   }
 
+  /**
+   * SaaS mode: counts a sign-up against TR_SIGNUPS_PER_HOUR per address (an IPv6 /64) and hour, in the throttler's
+   * storage (shared by the replicas with Redis); 429 past it. Called once the request passed the bot check.
+   */
+  private countSignup(ip: string): Promise<void> {
+    return config.saasEnabled ? this.attempts.count('signup', addressBucket(ip), config.throttle.signupsPerHour, HOUR_MS) : Promise.resolve();
+  }
+
   private signUserToken(user: User): string {
     const tokenPayload: JwtPayload = { sub: user.id, type: 'user', sv: user.sessionVersion ?? 0 };
     return this.jwtService.sign(tokenPayload);
@@ -176,6 +235,7 @@ export class AuthController {
     void this.mailService.welcomeNewUser(user, verificationToken ? verifyEmailUrl(verificationToken) : undefined);
   }
 
+  @Access('public')
   @Post('signup-provider')
   @UseGuards(OidcSignInThrottlerGuard)
   async signupWithProvider(
@@ -197,9 +257,11 @@ export class AuthController {
       relations: ['project'],
     });
 
+    const organizationInvites = await this.organizations.pendingInvites(normalizedEmail);
+
     // The provider vouches for the email only when it reports it as verified
     const emailVerified = decodedToken.email_verified === true;
-    if (invites.length > 0 && !emailVerified) {
+    if (invites.length + organizationInvites.length > 0 && !emailVerified) {
       throw new UnauthorizedException('The email must be verified with the provider to accept an invitation.');
     }
 
@@ -213,11 +275,17 @@ export class AuthController {
     // This endpoint can be used for signing in too in the case of providers.
     // Ensure that we forbid a new account if we have disabled signups.
     // But still allow logging in in case the account had already been created.
-    if (!config.signupsEnabled && invites.length === 0 && !accountExists) {
+    if (!config.signupsEnabled && invites.length === 0 && organizationInvites.length === 0 && !accountExists) {
       throw new ForbiddenException('Signups are invitation based only.');
     }
 
-    const { user, isNewUser } = await this.userService.create({ grantType: GrantType.Provider, name: decodedToken.name, email: decodedToken.email });
+    const { user, isNewUser } = await this.userService.create({
+      grantType: GrantType.Provider,
+      name: decodedToken.name,
+      email: decodedToken.email,
+      // SaaS mode: the invitations of a verified email are accepted below; without any, the person's own organization
+      ownOrganization: config.saasEnabled && invites.length + organizationInvites.length === 0 ? {} : undefined,
+    });
 
     if (emailVerified) {
       await this.userService.verifyEmailWithProvider(user.id, normalizedEmail);
@@ -235,10 +303,12 @@ export class AuthController {
     }
 
     await this.acceptInvites(invites, account);
+    await this.organizations.acceptInvites(organizationInvites, account);
 
     const token = this.signUserToken(account);
 
     if (isNewUser) {
+      await this.organizations.setUpNewAccount(account);
       await this.welcomeNewUser(user, emailVerified);
     }
 
@@ -258,6 +328,7 @@ export class AuthController {
       ttl: config.throttle.auth.ttl,
     },
   })
+  @Access('public')
   @Post('token')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -349,16 +420,36 @@ export class AuthController {
     return this.signUserToken(user);
   }
 
+  @Throttle({
+    default: {
+      limit: config.throttle.auth.limit,
+      ttl: config.throttle.auth.ttl,
+    },
+  })
+  @Access('public')
   @Post('forgot-password')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Request reset password email' })
   @ApiResponse({ status: HttpStatus.OK, description: 'Email sent' })
+  @ApiResponse({ status: HttpStatus.BAD_REQUEST, description: 'Bad request; turnstile_failed (bot check)' })
   @ApiResponse({ status: HttpStatus.NOT_FOUND, description: 'No user with such email found' })
-  async forgotPassword(@Body() payload: ForgotPasswordRequest) {
+  async forgotPassword(@Body() payload: ForgotPasswordRequest, @Ip() ip: string) {
+    // Before the account is looked up: a request that fails the bot check learns nothing about the email
+    await this.turnstile.assertHuman(payload.turnstileToken, ip, 'forgot-password');
     const { user, token } = await this.userService.forgotPassword(payload.email);
-    this.mailService.passwordResetToken(user, token);
+    // No token while a link sent moments ago still works: the answer is the same, so it does not tell
+    if (token) {
+      this.mailService.passwordResetToken(user, token);
+    }
   }
 
+  @Throttle({
+    default: {
+      limit: config.throttle.auth.limit,
+      ttl: config.throttle.auth.ttl,
+    },
+  })
+  @Access('public')
   @Post('reset-password')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Reset password from token' })
@@ -373,8 +464,8 @@ export class AuthController {
     this.mailService.passwordChanged(user);
   }
 
+  @Access('user', { whilePending: true })
   @Post('change-password')
-  @UseGuards(AuthGuard())
   @ApiOAuth2([])
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Change password using current one' })
@@ -388,8 +479,8 @@ export class AuthController {
     this.mailService.passwordChanged(user);
   }
 
+  @Access('user', { whilePending: true })
   @Post('verify-email')
-  @UseGuards(AuthGuard())
   @ApiOAuth2([])
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: `Verify the signed-in user's email with the token from its verification link` })
@@ -411,11 +502,22 @@ export class AuthController {
    * verified it: the invitations were sent to that mailbox.
    */
   private async acceptPendingInvites(user: User) {
+    try {
+      await this.acceptPendingInvitesOf(user);
+    } catch (error) {
+      // The proof (verification, reset) stands and is answered as such; the invitations stay pending, and the links
+      // emailed with them accept them later
+      this.logger.warn(`invites=pending reason=${error?.name ?? 'error'}`);
+    }
+  }
+
+  private async acceptPendingInvitesOf(user: User) {
     const invites = await this.inviteRepo.find({
       where: { email: user.email, status: InviteStatus.Sent },
       relations: ['project'],
     });
     await this.acceptInvites(invites, user);
+    await this.organizations.acceptInvites(await this.organizations.pendingInvites(user.email), user);
   }
 
   @Throttle({
@@ -424,18 +526,24 @@ export class AuthController {
       ttl: config.throttle.auth.ttl,
     },
   })
+  @Access('user', { whilePending: true })
   @Post('resend-verification-email')
-  @UseGuards(AuthGuard())
   @ApiOAuth2([])
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: `Email a new verification link for the current user's email` })
   @ApiResponse({ status: HttpStatus.NO_CONTENT, description: 'Sent, or nothing to do because the email is verified already' })
+  @ApiResponse({
+    status: HttpStatus.TOO_MANY_REQUESTS,
+    description: 'Too many requests, or TR_VERIFICATION_EMAILS_PER_HOUR reached for this account',
+  })
   @ApiResponse({ status: HttpStatus.UNAUTHORIZED, description: 'Unauthorized' })
   async resendVerificationEmail(@Req() req) {
     const requestingUser = this.authorizationService.getRequestUserOrClient(req, { mustBeUser: true });
     if (requestingUser.emailVerified) {
       return;
     }
+    // The same budget per account as e-mail changes: the address may be one the caller typed into the profile
+    await this.attempts.count('verification-email', requestingUser.id, config.throttle.verificationEmailsPerHour, HOUR_MS);
     // Replaces the previous link, which stops working
     const token = await this.userService.startEmailVerification(requestingUser);
     if (token) {
@@ -443,8 +551,26 @@ export class AuthController {
     }
   }
 
+  @Access('user', { whilePending: true })
+  @Post('accept-terms')
+  @ApiOAuth2([])
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({ summary: 'Accept the current terms of service and privacy policy (SaaS mode), e.g. after a new version' })
+  @ApiResponse({ status: HttpStatus.NO_CONTENT, description: 'Recorded' })
+  @ApiResponse({ status: HttpStatus.BAD_REQUEST, description: 'terms_not_accepted: the versions sent are not the ones in force' })
+  @ApiResponse({ status: HttpStatus.NOT_FOUND, description: 'Not in SaaS mode: there is nothing to accept' })
+  @ApiResponse({ status: HttpStatus.UNAUTHORIZED, description: 'Unauthorized' })
+  async acceptTerms(@Req() req, @Body() payload: AcceptTermsRequest) {
+    assertSaasEnabled();
+    const requestingUser = this.authorizationService.getRequestUserOrClient(req, { mustBeUser: true });
+    const accepted = acceptedTerms(payload);
+    if (accepted) {
+      await this.userService.acceptTerms(requestingUser.id, accepted);
+    }
+  }
+
+  @Access('user')
   @Post('accept-invite')
-  @UseGuards(AuthGuard())
   @ApiOAuth2([])
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Accept a pending project invite with the token from its invitation link' })
@@ -464,7 +590,7 @@ export class AuthController {
       throw new NotFoundException('invite not found');
     }
 
-    const accepted = await this.acceptInvites([invite], requestingUser);
+    const accepted = await this.acceptInvites([invite], requestingUser, { onLimit: 'refuse' });
     if (accepted.length === 0) {
       throw new NotFoundException('invite not found');
     }
@@ -472,15 +598,39 @@ export class AuthController {
     return { data: { projectId: invite.project.id, role: invite.role } };
   }
 
+  @Access('user')
+  @Post('accept-organization-invite')
+  @ApiOAuth2([])
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Accept a pending organization invite with the token from its invitation link (SaaS mode)' })
+  @ApiResponse({ status: HttpStatus.OK, type: AcceptOrganizationInviteResponse, description: 'Invite accepted' })
+  @ApiResponse({ status: HttpStatus.NOT_FOUND, description: 'No pending invite for this token and the signed-in email, or not in SaaS mode' })
+  @ApiResponse({ status: HttpStatus.UNAUTHORIZED, description: 'Unauthorized' })
+  async acceptOrganizationInvite(@Req() req, @Body() payload: AcceptOrganizationInviteRequest) {
+    assertSaasEnabled();
+    const requestingUser = this.authorizationService.getRequestUserOrClient(req, { mustBeUser: true });
+    // The token proves that the caller received this invitation, and the link only works for the email it was sent to
+    const invite = await this.organizations.inviteForToken(payload.inviteToken, requestingUser.email);
+    // Asked for by the person: an organization whose seats are all taken answers 402 plan_limit_reached
+    const [accepted] = invite ? await this.organizations.acceptInvites([invite], requestingUser, { onLimit: 'refuse' }) : [];
+    if (!accepted) {
+      throw new NotFoundException('invite not found');
+    }
+    // The role recorded by the acceptance itself (a membership that existed keeps a higher role)
+    return { data: { organizationId: invite.organizationId, slug: invite.organization.slug, role: accepted.role } };
+  }
+
   /**
    * Turns pending invites into project memberships. An invite is accepted only if it is still exactly as the caller
-   * checked it, since an admin may have sent a new link, changed the role or deleted it in the meantime.
+   * checked it, since an admin may have sent a new link, changed the role or deleted it in the meantime. An invite that
+   * would bring the person into an organization whose seats are all taken (SaaS mode, DESIGN §3.6) stays pending, or
+   * answers 402 `plan_limit_reached` with `onLimit: 'refuse'` (the acceptance the person asked for).
    */
-  private acceptInvites(invites: Invite[], user: User): Promise<Invite[]> {
+  private acceptInvites(invites: Invite[], user: User, options: { onLimit?: 'skip' | 'refuse' } = {}): Promise<Invite[]> {
     if (invites.length === 0) {
       return Promise.resolve([]);
     }
-    return this.inviteRepo.manager.transaction(async entityManager => {
+    return readCommittedTransaction(this.inviteRepo.manager, async entityManager => {
       // Invites belong to the email they were sent to, so only while the account still has it. The row lock holds an
       // email change until this commits (SQLite runs one write transaction at a time and has no row locks).
       const current = await entityManager.findOne(User, {
@@ -488,29 +638,67 @@ export class AuthController {
         select: ['id', 'email'],
         ...(isDbType(DbType.BETTER_SQLITE3) ? {} : { lock: { mode: 'pessimistic_write' as const } }),
       });
+      // The global lock order: the account (above), then the projects the memberships below reference (for share), then
+      // the organizations, each kind in the order of its ids
+      await lockProjectsForShare(
+        entityManager,
+        invites.map(invite => invite.project.id),
+      );
       const accepted: Invite[] = [];
-      for (const invite of invites) {
-        if (current?.email !== invite.email) {
-          continue;
+      for (const invite of [...invites].sort((a, b) => byCodeUnits(a.project.organizationId, b.project.organizationId))) {
+        if (current?.email === invite.email && (await this.acceptOneInvite(entityManager, invite, user, options))) {
+          accepted.push(invite);
         }
-        const { affected } = await entityManager.update(
-          Invite,
-          { id: invite.id, status: InviteStatus.Sent, role: invite.role, tokenHash: invite.tokenHash ?? IsNull() },
-          { status: InviteStatus.Accepted, tokenHash: null },
-        );
-        if (!affected) {
-          continue;
-        }
-        const membership = await entityManager.findOne(ProjectUser, {
-          where: { project: { id: invite.project.id }, user: { id: user.id } },
-        });
-        if (!membership) {
-          await entityManager.save(entityManager.create(ProjectUser, { project: { id: invite.project.id }, user, role: invite.role }));
-        }
-        accepted.push(invite);
       }
       return accepted;
     });
+  }
+
+  /** One invitation of {@link acceptInvites}: whether it was accepted. */
+  private async acceptOneInvite(
+    entityManager: EntityManager,
+    invite: Invite,
+    user: User,
+    options: { onLimit?: 'skip' | 'refuse' },
+  ): Promise<boolean> {
+    // Under the organization lock that a member removal takes, so the two cannot interleave (the user row is
+    // locked first and a removal never locks it, so the order cannot deadlock). Only into an organization that is
+    // open: an invite of a suspended or closed one stays as it is
+    const organization = await lockOrganization(entityManager, invite.project.organizationId);
+    if (!organization || !(await isOpenForMembers(entityManager, invite.project.organizationId))) {
+      return false;
+    }
+    // Still exactly as the caller read it, and locked, still pending, while its seat is counted: a stale link answers
+    // as no invitation (404), never as a full organization
+    const currentInvite = { id: invite.id, status: InviteStatus.Sent, role: invite.role, tokenHash: invite.tokenHash ?? IsNull() };
+    const stillCurrent = await entityManager.findOne(Invite, {
+      where: currentInvite,
+      ...(isDbType(DbType.BETTER_SQLITE3) ? {} : { lock: { mode: 'pessimistic_write' as const } }),
+    });
+    if (!stillCurrent) {
+      return false;
+    }
+    const refusal = await seatRefusal(entityManager, organization, { email: invite.email, userId: user.id }, 'member', user.id);
+    if (refusal) {
+      if (options.onLimit === 'refuse') {
+        throw refusal;
+      }
+      return false;
+    }
+    const { affected } = await entityManager.update(Invite, currentInvite, { status: InviteStatus.Accepted, tokenHash: null });
+    if (!affected) {
+      return false;
+    }
+    // The organization membership first, then the project's (DESIGN §4.3): a project membership alone gives no
+    // access outside the project's organization
+    await ensureMember(entityManager, invite.project.organizationId, user.id);
+    const membership = await entityManager.findOne(ProjectUser, {
+      where: { project: { id: invite.project.id }, user: { id: user.id } },
+    });
+    if (!membership) {
+      await entityManager.save(entityManager.create(ProjectUser, { project: { id: invite.project.id }, user, role: invite.role }));
+    }
+    return true;
   }
 
   // Sign-in with an OpenID Connect provider (e.g. Ever ID). Accounts are found by the provider's issuer and subject
@@ -561,7 +749,8 @@ export class AuthController {
     }
 
     const invites = await this.pendingInvites(identity.email);
-    if (!config.signupsEnabled && invites.length === 0) {
+    const organizationInvites = await this.organizations.pendingInvites(identity.email);
+    if (!config.signupsEnabled && invites.length === 0 && organizationInvites.length === 0) {
       throw new AuthProviderException(HttpStatus.FORBIDDEN, 'signup_disabled', 'Signups are invitation based only.');
     }
 
@@ -573,7 +762,10 @@ export class AuthController {
       pending,
       name: identity.name,
       email: normalizeEmail(identity.email),
-      invites: invites.map(invite => ({ id: invite.id, projectName: invite.project?.name })),
+      invites: [
+        ...invites.map(invite => ({ id: invite.id, projectName: invite.project?.name })),
+        ...organizationInvites.map(invite => ({ id: invite.id, organizationName: invite.organization?.name })),
+      ],
     });
   }
 
@@ -583,6 +775,7 @@ export class AuthController {
       ttl: config.throttle.auth.ttl,
     },
   })
+  @Access('public')
   @Post('everid/signup-confirm')
   @HttpCode(HttpStatus.OK)
   @Header('Cache-Control', 'no-store')
@@ -590,12 +783,16 @@ export class AuthController {
   @ApiResponse({ status: HttpStatus.OK, type: NewUserDTO, description: 'Account created and signed in' })
   @ApiResponse({ status: HttpStatus.BAD_REQUEST, description: 'Ever ID sign-in is off, or the record is invalid or expired' })
   @ApiResponse({ status: HttpStatus.CONFLICT, description: 'An account with this email, or for this identity, exists already' })
-  async confirmOidcSignup(@Body() payload: ProviderSignupConfirmRequest) {
+  async confirmOidcSignup(@Body() payload: ProviderSignupConfirmRequest, @Ip() ip: string) {
     const pending = this.everIdSessions.unseal(payload.pending, 'signup');
     if (!pending) {
       throw new AuthProviderException(HttpStatus.BAD_REQUEST, 'pending_invalid', 'The sign-up expired, please sign in again');
     }
     this.assertOidcActive(pending.provider);
+    // SaaS mode: the terms ticked on the confirmation screen, when it sent them; otherwise they are asked for next
+    const terms = payload.termsVersion || payload.privacyVersion ? acceptedTerms(payload) : undefined;
+    // Counted once the sealed record from a real sign-in at the provider is known good
+    await this.countSignup(ip);
 
     if (await this.everIdSessions.findIdentity(pending.issuer, pending.subject)) {
       throw new AuthProviderException(HttpStatus.CONFLICT, 'subject_linked', 'This identity is connected to an account already');
@@ -608,11 +805,23 @@ export class AuthController {
       );
     }
     const invites = await this.pendingInvites(pending.email);
-    if (!config.signupsEnabled && invites.length === 0) {
+    const organizationInvites: OrganizationInvite[] = await this.organizations.pendingInvites(pending.email);
+    if (!config.signupsEnabled && invites.length === 0 && organizationInvites.length === 0) {
       throw new AuthProviderException(HttpStatus.FORBIDDEN, 'signup_disabled', 'Signups are invitation based only.');
     }
 
-    const { user, isNewUser } = await this.userService.create({ grantType: GrantType.Provider, name: pending.name, email: pending.email });
+    // Only the invitations the person ticked on the confirmation screen; without any, the person's own organization
+    // (SaaS mode) is made with the account
+    const accept = new Set(payload.acceptInvites ?? []);
+    const tickedInvites = invites.filter(invite => accept.has(invite.id));
+    const tickedOrganizationInvites = organizationInvites.filter(invite => accept.has(invite.id));
+    const { user, isNewUser } = await this.userService.create({
+      grantType: GrantType.Provider,
+      name: pending.name,
+      email: pending.email,
+      ownOrganization: config.saasEnabled && tickedInvites.length + tickedOrganizationInvites.length === 0 ? {} : undefined,
+      terms,
+    });
     if (!isNewUser) {
       // Created by someone else since the check above: never signed in to
       throw new AuthProviderException(
@@ -632,12 +841,10 @@ export class AuthController {
     await this.userService.verifyEmailWithProvider(user.id, pending.email);
     const account = await this.userService.findById(user.id);
 
-    // Only the invitations the person ticked on the confirmation screen
-    const accept = new Set(payload.acceptInvites ?? []);
-    await this.acceptInvites(
-      invites.filter(invite => accept.has(invite.id)),
-      account,
-    );
+    await this.acceptInvites(tickedInvites, account);
+    await this.organizations.acceptInvites(tickedOrganizationInvites, account);
+    // When none of the ticked invitations could be accepted (sent again or revoked meanwhile), still an organization
+    await this.organizations.setUpNewAccount(account);
 
     await this.welcomeNewUser(account, true);
     const accessToken = await this.signOidcUserToken(
@@ -656,8 +863,8 @@ export class AuthController {
       ttl: config.throttle.auth.ttl,
     },
   })
+  @Access('user', { whilePending: true })
   @Post('identities/connect')
-  @UseGuards(AuthGuard())
   @ApiOAuth2([])
   @HttpCode(HttpStatus.OK)
   @Header('Cache-Control', 'no-store')
@@ -696,8 +903,8 @@ export class AuthController {
       ttl: config.throttle.auth.ttl,
     },
   })
+  @Access('user', { whilePending: true })
   @Post('identities/connect/confirm')
-  @UseGuards(AuthGuard())
   @ApiOAuth2([])
   @HttpCode(HttpStatus.OK)
   @Header('Cache-Control', 'no-store')
@@ -729,8 +936,8 @@ export class AuthController {
     return { data: identities.find(item => item.id === identity.id) };
   }
 
+  @Access('user', { whilePending: true })
   @Get('identities')
-  @UseGuards(AuthGuard())
   @ApiOAuth2([])
   @HttpCode(HttpStatus.OK)
   @Header('Cache-Control', 'no-store')
@@ -743,8 +950,8 @@ export class AuthController {
     return { data: await this.everIdSessions.listForUser(requestingUser.id) };
   }
 
+  @Access('user', { whilePending: true })
   @Delete('identities/:id')
-  @UseGuards(AuthGuard())
   @ApiOAuth2([])
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Disconnect a sign-in identity from the signed-in account' })
@@ -771,6 +978,7 @@ export class AuthController {
   // Not under the per-address auth rate limit: the issuer sends every logout from its own servers, and a mass sign-out
   // must not leave sessions open. Each request is a signature check at most (unknown keys are refetched at most every
   // 30 s); only verified, unseen logout tokens reach the database.
+  @Access('webhook')
   @Post('everid/backchannel-logout')
   @HttpCode(HttpStatus.OK)
   @Header('Cache-Control', 'no-store')

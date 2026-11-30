@@ -10,6 +10,9 @@ import {
   AuthError,
   AuthState,
   ConfirmProviderSignup,
+  GetUserInfo,
+  Logout,
+  SetUserInfo,
   ReceiveAPIAccessToken,
   ReceiveAuthProviderCode,
   RedirectToAuthProvider,
@@ -81,6 +84,22 @@ describe('AuthState provider sign-in', () => {
     expect(store.selectSnapshot(state => state.auth.errorMessage)).toBe(ACCOUNT_EXISTS_MESSAGE);
     expect(dispatched).toEqual([new Navigate(['/login'])]);
     expect(store.selectSnapshot(state => state.auth.isAuthenticated)).toBeFalse();
+    // No return address given: none is kept
+    expect(store.selectSnapshot(state => state.auth.redirectTo)).toBeUndefined();
+  });
+
+  it('goes back where an Ever ID sign-in was started after the usual sign-in, when an account has the same email', () => {
+    store.dispatch(new ReceiveAuthProviderCode('everid-code', oidc, '/ever-connect/provision'));
+    http
+      .expectOne(`${endpoint}/auth/signup-provider`)
+      .flush({ error: { code: 'account_exists', message: 'exists' } }, { status: 409, statusText: 'Conflict' });
+    expect(store.selectSnapshot(state => state.auth.redirectTo)).toBe('/ever-connect/provision');
+
+    // The person signs in with their password next
+    store.dispatch(new ReceiveAPIAccessToken({ accessToken: 'token' }));
+    const navigates = dispatched.filter(action => action instanceof Navigate) as Navigate[];
+    expect(navigates.map(action => action.path)).toEqual([['/login'], ['/ever-connect/provision']]);
+    expect(store.selectSnapshot(state => state.auth.redirectTo)).toBeUndefined();
   });
 
   it('shows a message when the Ever ID request cannot be built (no secure context)', async () => {
@@ -102,5 +121,46 @@ describe('AuthState provider sign-in', () => {
     req.flush({ data: { id: 'u1', name: 'N', email: 'e', accessToken: 'token' } });
     expect(store.selectSnapshot(AuthState.pendingSignup)).toBeUndefined();
     expect(dispatched.some(action => action instanceof ReceiveAPIAccessToken)).toBeTrue();
+  });
+
+  it('drops a profile that arrives after a sign-out, so the session stays signed out (bot review of #679)', () => {
+    localStorage.setItem('accessToken', 'token-1');
+    store.reset({ ...store.snapshot(), auth: { ...store.snapshot().auth, isAuthenticated: true } });
+    store.dispatch(new GetUserInfo());
+    store.dispatch(new Logout(undefined, true));
+    http.expectOne(`${endpoint}/users/me`).flush({ data: { id: 'u1', name: 'N', email: 'e', pending: null } });
+    expect(store.selectSnapshot(AuthState.isAuthenticated)).toBeFalse();
+    expect(store.selectSnapshot(AuthState.user)).toBeUndefined();
+
+    // The same session keeps its answer
+    localStorage.setItem('accessToken', 'token-2');
+    store.reset({ ...store.snapshot(), auth: { ...store.snapshot().auth, isAuthenticated: true } });
+    store.dispatch(new GetUserInfo());
+    http.expectOne(`${endpoint}/users/me`).flush({ data: { id: 'u2', name: 'N', email: 'e', pending: null } });
+    expect(store.selectSnapshot(AuthState.user)?.id).toBe('u2');
+  });
+
+  it('stores a profile only for the account the current token signs in (bot review of #679)', () => {
+    const jwtFor = (sub: string) => {
+      const claims = btoa(JSON.stringify({ sub, exp: 4102444800 }))
+        .replace(/=+$/, '')
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_');
+      return `eyJhbGciOiJub25lIn0.${claims}.signature`;
+    };
+    store.reset({ ...store.snapshot(), auth: { ...store.snapshot().auth, isAuthenticated: true, user: undefined } });
+    localStorage.setItem('accessToken', jwtFor('u1'));
+    store.dispatch(new SetUserInfo({ id: 'u1', name: 'One', email: 'one@example.com', pending: 'email_not_verified' }));
+    expect(store.selectSnapshot(AuthState.user)?.id).toBe('u1');
+
+    // Another tab signed in someone else: a profile of u1 read before is not theirs
+    localStorage.setItem('accessToken', jwtFor('u2'));
+    store.dispatch(new SetUserInfo({ id: 'u1', name: 'One', email: 'one@example.com', pending: null }));
+    expect(store.selectSnapshot(AuthState.user)?.pending).toBe('email_not_verified');
+
+    // Signed out: nothing is stored
+    localStorage.removeItem('accessToken');
+    store.dispatch(new SetUserInfo({ id: 'u2', name: 'Two', email: 'two@example.com', pending: null }));
+    expect(store.selectSnapshot(AuthState.user)?.id).toBe('u1');
   });
 });

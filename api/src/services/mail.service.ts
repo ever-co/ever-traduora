@@ -4,11 +4,14 @@ import { config } from '../config';
 import { ProjectUser } from '../entity/project-user.entity';
 import { User } from '../entity/user.entity';
 import { Invite } from '../entity/invite.entity';
+import { OrganizationInvite } from '../entity/organization-invite.entity';
+import { Organization } from '../entity/organization.entity';
 import * as Handlebars from 'handlebars';
 import { join } from 'path';
 import { fstat, readFileSync } from 'fs';
 import * as previewEmail from 'preview-email';
 import { passwordResetUrl } from '../utils/password-reset-url';
+import { requiresVerifiedEmail } from '../accounts/account-policy';
 
 // For the debug preview only: it shows the plain text inside HTML, where '<' and '&' would be read as markup
 const escapeHtml = (text: string): string => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -25,6 +28,8 @@ export default class MailService {
     invitedToProject: this.mustCompileTemplate('invited-to-project.txt'),
     invitedToPlatform: this.mustCompileTemplate('invited-to-platform.txt'),
     verifyEmail: this.mustCompileTemplate('verify-email.txt'),
+    invitedToOrganization: this.mustCompileTemplate('invited-to-organization.txt'),
+    addedToOrganization: this.mustCompileTemplate('added-to-organization.txt'),
   };
 
   constructor() {
@@ -61,6 +66,7 @@ export default class MailService {
         user: user,
         virtualHost: config.virtualHost,
         verifyEmailUrl: verifyEmailUrl,
+        verificationRequired: requiresVerifiedEmail(),
       }),
     });
   }
@@ -120,6 +126,36 @@ export default class MailService {
       text: this.knownTemplates.invitedToPlatform({
         invite: invite,
         inviteUrl: inviteUrl,
+        virtualHost: config.virtualHost,
+        verificationRequired: requiresVerifiedEmail(),
+      }),
+    });
+  }
+
+  async invitedToOrganization(invite: OrganizationInvite, organization: Organization, inviteUrl: string) {
+    await this.send({
+      from: this.from,
+      to: invite.email,
+      subject: 'You have been invited to an organization on Traduora',
+      text: this.knownTemplates.invitedToOrganization({
+        invite,
+        organization,
+        inviteUrl,
+        virtualHost: config.virtualHost,
+        verificationRequired: requiresVerifiedEmail(),
+      }),
+    });
+  }
+
+  async addedToOrganization(user: User, organization: Organization, role: string) {
+    await this.send({
+      from: this.from,
+      to: user.email,
+      subject: 'You have been added to an organization on Traduora',
+      text: this.knownTemplates.addedToOrganization({
+        user,
+        organization,
+        role,
         virtualHost: config.virtualHost,
       }),
     });

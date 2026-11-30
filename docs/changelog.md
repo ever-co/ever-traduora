@@ -6,6 +6,168 @@ sidebar_label: Changelog
 
 To download the source code for each release, check out [GitHub](https://github.com/ever-co/ever-traduora/releases). Alternatively docker images are available for each release on [Docker Hub](https://cloud.docker.com/u/everco/repository/docker/everco/ever-traduora).
 
+## 0.25.0
+
+Released 2026-11-30.
+
+- Organizations: every project and every account now belongs to an organization. The upgrade puts every existing
+  project and user into one default organization (`TR_DEFAULT_ORGANIZATION_NAME`, "My organization" by default): the
+  account with `TR_ADMIN_EMAIL` becomes its owner (else the earliest project admin, else the earliest account),
+  everyone else a member, and nobody gets access to a project they could not open before. With `TR_SAAS_ENABLED` unset,
+  the default, the web app shows no organization and works as before. `TR_SAAS_ENABLED=true` is the hosted,
+  multi-tenant mode of app.traduora.co: an organization per sign-up, plans with seat and string limits, e-mail
+  confirmation, terms acceptance, and a bot check once the Turnstile keys are set. See [Configuration](configuration.md)
+
+- Security headers on every install: a Content-Security-Policy that allows the app itself and Google Fonts (and
+  Cloudflare Turnstile and the Ever ID issuer when they are configured), HSTS when `TR_VIRTUAL_HOST` is https, and
+  helmet's other headers. A browser now refuses to show Traduora in a frame of another site, and refuses scripts that a
+  proxy injects into its pages. `TR_CORS_ORIGINS` limits CORS to a list of origins, and `TR_TRUST_PROXY` lets the rate
+  limits see each visitor's own address behind a reverse proxy
+
+- Export API: `GET /api/v1/projects/:projectId/exports` takes an optional `labelId` and then exports only the terms
+  that carry that label, so a build or CI job can fetch the strings of one feature instead of the whole project. It
+  combines with `untranslated` and `fallbackLocale` (the fallback locale does not bring back terms the label left
+  out). A `labelId` that is not a label id answers 400, and one that is not a label of the project answers 404.
+  Without `labelId` the export is the same as before
+
+- [PR-555:](https://github.com/ever-co/ever-traduora/pull/555) Fix slow flat exports (JSON flat, YAML flat, properties, strings, gettext) for projects with many terms (thanks @joelsoedito)
+
+- SQLite: deleting a term or a locale deletes its translations again. Since two old migrations rebuilt the translation
+  table without its foreign keys, those translations stayed in the database. The upgrade restores the foreign keys and
+  removes the translations left behind by terms and locales deleted before; every other translation and its labels stay.
+  The index on the translation's modification date, which the monthly count of changed translations reads, is kept.
+  PostgreSQL and MySQL are not touched
+
+- XLIFF 1.2 export: a translation with `&amp;` in it (`Use &amp; for an ampersand`) is written with every `&` escaped
+  (`<target>Use &amp;amp; for an ampersand</target>`, also in `<source>`) and reads back as it was saved. Before, the
+  export wrote `Use &amp; for an ampersand`, which translation tools and Traduora's own import read as
+  `Use & for an ampersand`, so importing the file back changed the translation. Other values, the trans-unit ids and
+  the layout of the file are written as before
+
+- Android XML and RESX export: a translation with `&amp;` in it (`Use &amp; for an ampersand`) is written with every
+  `&` escaped (`Use &amp;amp; for an ampersand`) and reads back as it was saved. Before, the export wrote
+  `Use &amp; for an ampersand`, which Android, .NET and Traduora's own import read as `Use & for an ampersand`, so
+  importing the file back changed the translation. Android XML import keeps `&amp;amp;` inside an inline tag the same
+  way: `<b>&amp;amp;</b>` is stored as `<b>&amp;amp;</b>`, where it was stored as `<b>&amp;</b>`. A term with a tab or
+  a line break is written as `&#9;`, `&#10;` or `&#13;` in the `name` attribute. Before, the character was written as
+  it is, a .NET reader saw a space instead, and the key no longer matched the term. Other values are written as before
+
+- Password reset emails: an account is sent one reset email per `TR_PASSWORD_RESET_COOLDOWN` seconds (60 by default,
+  `0` turns this off), whoever asks for it. A `POST /api/v1/auth/forgot-password` for an account that was sent a link
+  less than that ago keeps that link working, sends no email and is answered 200 as before, so the caller cannot tell;
+  requests made at the same time send one email. Before, each request sent another email and voided the link sent
+  before: anyone who knew the email could send its owner reset emails in a loop (up to 100 a minute in production, and
+  behind a proxy all callers share that limit), keep them from finishing a reset, and spend the mail sender's quota
+
+- Terms page: a label that could not be added to a term or removed from it (a label deleted in another tab, a change
+  that conflicted with another one, a lost connection) is taken off the term again, or put back on it, and the page shows the
+  error. Before, the page showed the change as done and no error, and the change was gone after a reload
+- On the terms and labels pages, screen readers name the delete button of each card after what it deletes:
+  "Delete term greeting", "Delete label todo". Before, each of these buttons was read out as "close", the text of its
+  icon, so a page of ten terms had ten identical "close" buttons, nothing said that they delete, and a screen reader
+  user could delete the wrong term or label. The icon is no longer read out
+
+- Android XML and RESX export: a term with `&`, `<` or `>` in it (`Terms & Conditions`, `a<b`) is written with
+  `&amp;`, `&lt;` and `&gt;` in the `name` attribute of its `<string>` or `<data>`. Before, these characters were
+  written as they are, which is not well-formed XML: Android, .NET and other XML readers refused the whole file, and
+  importing it back into Traduora failed. Translations were already written correctly
+
+- Password reset API: `POST /api/v1/auth/forgot-password` and `POST /api/v1/auth/reset-password` take the rate limit
+  of the other auth routes (sign-in, the verification email): `TR_AUTH_THROTTLE_LIMIT` requests per
+  `TR_AUTH_THROTTLE_TTL` from one address (10 per minute, 100 in production), then 429 Too Many Requests. Before, they
+  had no limit: anyone could send a person reset emails in a loop, and each one voided the link sent before, so the
+  person could not reset their password; an email could be checked for an account at full speed; and reset tokens
+  could be tried without end
+
+- A person's export and deletion requests from app.ever.co (Ever Platform connection) get answers Ever Platform takes.
+  Before, an export was answered `exported` without the address Ever Platform requires (so it was refused), and a
+  deletion was answered `anonymised`, a final answer, though only the Ever ID was removed and the account stayed. Now
+  each part has its own switch, off by default: `TR_EVER_CONNECT_PERSON_EXPORT_ENABLED=true` makes the export and
+  answers `exported` with the address of **My data exports** at the installation's reported https address
+  (**Installation address**);
+  `TR_EVER_CONNECT_PERSON_DELETION_ENABLED=true` deletes the matched accounts as **Delete account** does, unless the
+  account operates this installation or is the last admin of a project, and answers `deleted`. Off, or kept, the answer
+  is `failed` (`export_not_available`, `account_deletion_pending`), which keeps the request open on Ever Platform. See
+  [Ever Platform connection](ever-platform/connection.md)
+
+- Project activity API: a `locale` given more than once (`?locale=fr&locale=de_DE`) or in brackets (`?locale[]=fr`,
+  `?locale[x]=fr`) is refused with 400 Bad Request. Before, the filter was dropped and the changes of every locale were
+  listed, with no error. A missing or empty `locale` still lists every locale
+
+- Term label filter API: a `labelId` given more than once (`?labelId=a&labelId=b`) or in brackets (`?labelId[]=a`,
+  `?labelId[x]=a`) on `GET /api/v1/projects/:projectId/terms/filter-by-label` is refused with 400 Bad Request. Before,
+  most of these forms failed with a server error (500), and `?labelId[]=<id>` filtered by that label. A missing or
+  empty `labelId` still answers an empty list, and one label id filters as before
+
+- Project activity on SQLite (the default database) lists the changes made within one second in the order they were
+  made. Before, a change was recorded there with a time in whole seconds, so changes to different translations made in
+  the same second were ordered by their change numbers, which count per translation: an older change could be listed
+  above a newer one, and `limit` could leave out the newest (e.g. three edits of one translation, then one of another).
+  The time is now recorded in milliseconds, and the changes recorded before keep their place. Postgres and MySQL are
+  unchanged
+
+- Project activity API: `GET /api/v1/projects/:projectId/activity` lists the latest changes made to the translations
+  of a project, newest first, with the term, the locale code, the previous and the new value and the user who made the
+  change (none for API clients). `locale=<code>` narrows it to one locale and `limit` (1 to 100, 50 by default) sets how
+  many to return. It needs the same permission as viewing translations. Before, the history could only be read one
+  translation at a time
+
+- Two label changes on the same term or translation at once both stay. Before, adding a label to a term, or removing
+  one from a term or a translation, wrote back the whole set of labels it had read, so a label that another request
+  added meanwhile was removed, with nothing recorded (e.g. two labels added to one term at once kept only one). Now each
+  of these requests adds or removes its own label only. A label added to a term while an import or a new locale adds
+  translations of the term now goes to those translations too: before, on Postgres and MySQL, they could miss it. It
+  also goes to a translation that is created at that moment in another way, by the first save of its value or by a
+  label added to it: before, such a translation got the labels its term had when the request started, so it could miss
+  the label, on every database. With several API instances, a first save of a translation's value at the same time as
+  a label that adds that translation on another instance keeps the label too: before, on Postgres, the save could
+  remove it, with nothing recorded
+
+- A label added to or removed from a translation while an import into its locale runs (also a label added to its term,
+  which goes to all its translations) stays so. Before, on Postgres and MySQL, the import wrote back the labels each
+  translation had when it started, so it removed a label added meanwhile and brought back one removed meanwhile, with
+  nothing recorded. An import now never removes a label: it only adds to each translation the labels of its term it
+  lacks
+
+- An import keeps the labels set on a single translation. Before, every translation it wrote got the labels of its term
+  only, so a label added to one translation (and not to its term) was removed, with nothing recorded, also when
+  `overwrite=false` filled an empty translation. Now a translation that is already stored keeps its labels and gets
+  those of its term it does not have yet; a new one still gets the labels of its term
+
+- Import API: `overwrite=false` on `POST /projects/:projectId/imports` keeps the translations that already have a
+  value in the locale and fills only the empty or missing ones (new terms are still added); without it an import
+  replaces values as before. See [Formats](concepts/formats.md#importing-without-overwriting)
+
+- A label can be added to the translation of a term that has no translation in
+  that locale yet, as a term that an import added in another locale. Before, the
+  API answered 404, so on the translations page of the other locale no label was
+  added and no error was shown. Now the API adds the translation, empty and with
+  the labels of the term, and the label. A label that the translation already
+  has is not added twice. The translations page also shows the error of a label
+  that could not be added or removed: before, it went only to the label dialog,
+  which was already closed. The page then loads the locale again, so such a
+  label no longer looks added (or removed) and can be picked again
+
+- The label filter of the terms page shows each term with all of its labels. Before, a term with the labels A and B showed only A when the list was filtered by A, and the label picker of that term offered B again. The filtered list now follows what is done on the page: a term leaves it when the picked label is removed from it or when it is deleted, and joins it when it gets that label. Before, the card stayed as it was, and deleting it again failed with "not found". The label filter still applies after something is typed in the search box. The API `GET /api/v1/projects/:projectId/terms/filter-by-label` also returns each term with all of its labels, not only the one filtered by
+
+- The term, context and translation fields show Save and Revert when you reach them with Tab, not only when you click
+  them. Before, a keyboard user who typed in a field saw no button, and only the undocumented Ctrl+Enter saved, so text
+  typed before tabbing away was never saved. After a save or a revert (Ctrl+Enter, Escape or a click on Save or Revert),
+  the focus stays in the field instead of going back to the top of the page, so keyboard and screen reader users keep
+  their place in a long list; typing in it again shows Save and Revert again. A field you only tabbed through or
+  clicked, without typing, shows the new text when the page changes it, e.g. after a switch to another locale, so its
+  Save no longer writes the text of the previous locale. A text you typed and did not save is dropped when you pick
+  another locale or reference locale, instead of being saved to the newly picked one. Clicking the context of a term
+  created without one no longer throws an error in the browser console, and the length shows 0
+
+- Export with "not translated keys" and a fallback locale holds only the terms that have no translation in the exported locale, each with the value of the fallback locale. Before, it held every term of the project, the translated ones with the fallback locale's value, so translating the file and importing it back overwrote the existing translations with the fallback text. An export with a fallback locale that is not a locale of the project (possible through the API) keeps the terms without a translation, with an empty value: before, it left them out, and with "not translated keys" the file was empty
+
+- Ever ID sign-in that finds an account with the same email (sign in the usual way, then connect): the usual sign-in
+  now returns where the Ever ID sign-in was started, e.g. the confirmation of a project from app.ever.co
+- A database migration adds two indexes to `ever_connect_provision` (the answers to provisioning intents), for the
+  background round's lookups of unfinished answers; no data changes. It runs automatically at start unless
+  `TR_DB_AUTOMIGRATE=false`
+
 ## 0.24.2
 
 Released 2026-11-22.

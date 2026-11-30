@@ -19,9 +19,38 @@ import { PublishedPasswordException, TooManyRequestsException } from '../errors'
 import { UserLoginAttemptsStorage } from '../redis/user-login-attempts.storage';
 import { config } from '../config';
 import { isPublishedPassword } from '../utils/published-passwords';
+import { lockAccountRow, lockProjectsOf, readCommittedTransaction } from '../utils/database-locks';
+import { lockAccount } from './ever-id-session.service';
 import { EMAIL_VERIFICATION_VALID_DAYS, generateEmailVerificationToken, hashEmailVerificationToken } from '../utils/email-verification-token';
+import {
+  createOrganizationWithOwner,
+  deleteAccountsWithOrganizations,
+  joinDefaultOrganization,
+  personalOrganizationName,
+  releaseFormerEmailInvites,
+} from './organization/organization-membership';
 
 const noEmailVerificationToken = { emailVerificationTokenHash: null, emailVerificationExpires: null };
+
+// How long a password reset link works
+const PASSWORD_RESET_VALID_HOURS = 4;
+
+/**
+ * Whether the user holds a reset link that still works and was sent less than TR_PASSWORD_RESET_COOLDOWN seconds ago.
+ * A link is sent when it is made and expires PASSWORD_RESET_VALID_HOURS later, so its expiry tells when it was sent.
+ */
+const holdsRecentPasswordResetLink = (user: User): boolean => {
+  const cooldownMs = config.passwordReset.cooldownSeconds * 1000;
+  if (cooldownMs <= 0 || !user.encryptedPasswordResetToken?.length || !user.passwordResetExpires) {
+    return false;
+  }
+  const expires = moment(user.passwordResetExpires);
+  if (!expires.isAfter(Date.now())) {
+    return false;
+  }
+  const sentAt = expires.subtract(PASSWORD_RESET_VALID_HOURS, 'hours');
+  return moment().diff(sentAt) < cooldownMs;
+};
 
 const assertNotPublishedPassword = (password: string) => {
   if (isPublishedPassword(password)) {
@@ -36,7 +65,6 @@ export class UserService {
 
   constructor(
     @InjectRepository(User) private userRepo: Repository<User>,
-    @InjectRepository(ProjectUser) private projectUsersRepo: Repository<ProjectUser>,
     private readonly loginAttemptsStorage: UserLoginAttemptsStorage,
   ) {
     this.loginAttemptsTTL = config.loginAttempts.ttl;
@@ -54,11 +82,17 @@ export class UserService {
     email,
     name,
     password,
+    ownOrganization,
+    terms,
   }: {
     grantType: GrantType;
     email: string;
     name: string;
     password?: string;
+    /** SaaS mode, a sign-up that accepts no invitation: the person's own organization, made with the account. */
+    ownOrganization?: { name?: string };
+    /** SaaS mode: the versions of the terms and privacy policy accepted with the sign-up, recorded on the account. */
+    terms?: { termsVersion: string; privacyVersion: string };
   }): Promise<{ user: User; isNewUser: boolean }> {
     const normalizedEmail = normalizeEmail(email);
     const exists = await this.userRepo.findOneBy({ email: normalizedEmail });
@@ -76,6 +110,9 @@ export class UserService {
     const user = new User();
     user.name = name;
     user.email = normalizedEmail;
+    if (terms) {
+      Object.assign(user, terms, { termsAcceptedAt: new Date() });
+    }
 
     if (grantType === GrantType.Password) {
       if (!password) {
@@ -86,15 +123,36 @@ export class UserService {
       user.encryptedPassword = Buffer.from(await bcrypt.hash(password, 10), 'utf-8');
     }
 
-    const newUser = await this.userRepo.save(user);
+    // The account and its organization in one transaction: a failure leaves neither, and the sign-up can be sent again.
+    // A single-tenant install has one organization that everyone is in. In SaaS mode the sign-up decides: the person's
+    // own organization, or the inviting one once the invitation is accepted (AuthController)
+    const newUser = await readCommittedTransaction(this.userRepo.manager, async tx => {
+      const saved = await tx.save(user);
+      if (!config.saasEnabled) {
+        await joinDefaultOrganization(tx, saved.id);
+      } else if (ownOrganization) {
+        const organizationName = ownOrganization.name?.trim() || personalOrganizationName(saved.name);
+        await createOrganizationWithOwner(tx, { name: organizationName, ownerId: saved.id });
+      }
+      return saved;
+    });
     return { user: newUser, isNewUser: true };
   }
 
-  async forgotPassword(email: string): Promise<{ user: User; token: string }> {
+  /**
+   * Makes a new password reset token for the account with this email and returns it, to be emailed. While the account
+   * holds a link sent less than TR_PASSWORD_RESET_COOLDOWN seconds ago, that link stays the one that works and no token
+   * is returned: whoever knows the email can neither flood its owner with reset emails nor void the link they got.
+   */
+  async forgotPassword(email: string): Promise<{ user: User; token: string | null }> {
     const normalizedEmail = normalizeEmail(email);
     const user = await this.userRepo.findOneOrFail({
       where: { email: normalizedEmail },
     });
+
+    if (holdsRecentPasswordResetLink(user)) {
+      return { user, token: null };
+    }
 
     const token = await new Promise<string>((resolve, reject) => {
       crypto.randomBytes(32, (err, buf) => {
@@ -106,49 +164,74 @@ export class UserService {
       });
     });
 
-    user.encryptedPasswordResetToken = Buffer.from(await bcrypt.hash(token, 10), 'utf-8');
-
-    user.passwordResetExpires = moment().add(4, 'hours').toDate();
+    const changes = {
+      encryptedPasswordResetToken: Buffer.from(await bcrypt.hash(token, 10), 'utf-8'),
+      passwordResetExpires: moment().add(PASSWORD_RESET_VALID_HOURS, 'hours').toDate(),
+    };
 
     // Write only the reset token, and only for the email it is sent to: writing the loaded user would put back
     // anything changed meanwhile (e.g. a published password removed by a concurrent sign-in), and changing the email
-    // in the meantime discards the token
+    // in the meantime discards the token. Only over the token read above, so that of requests made at the same time
+    // only the first one sends an email
     const { affected } = await this.userRepo.update(
-      { id: user.id, email: user.email },
-      { encryptedPasswordResetToken: user.encryptedPasswordResetToken, passwordResetExpires: user.passwordResetExpires },
+      { id: user.id, email: user.email, encryptedPasswordResetToken: user.encryptedPasswordResetToken ?? IsNull() },
+      changes,
     );
     if (!affected) {
-      throw new NotFoundException('user not found');
+      if (!(await this.userRepo.findOneBy({ id: user.id, email: user.email }))) {
+        throw new NotFoundException('user not found');
+      }
+      // Another request replaced the token meanwhile: its email is the one that goes out
+      return { user, token: null };
     }
 
-    return { user, token };
+    return { user: { ...user, ...changes }, token };
   }
 
   async updateUserData(userId: string, updates: { name?: string; email?: string }): Promise<{ user: User; emailChanged: boolean }> {
-    const current = await this.userRepo.findOneByOrFail({ id: userId });
-    const changes: Partial<User> = { ...updates };
-    if (updates.email) {
-      changes.email = normalizeEmail(updates.email);
-    }
+    // The account's row first (the global lock order), then, when the e-mail changes, its organizations
+    return readCommittedTransaction(this.userRepo.manager, async tx => {
+      const current = await lockAccountRow(tx, userId);
+      if (!current) {
+        throw new NotFoundException('user not found');
+      }
+      const changes: Partial<User> = { ...updates };
+      if (updates.email) {
+        changes.email = normalizeEmail(updates.email);
+      }
 
-    // Nothing proves that the owner reads the new address, and links sent to the old one must not count for it
-    const emailChanged = changes.email !== undefined && changes.email !== current.email;
-    if (emailChanged) {
-      Object.assign(changes, {
-        emailVerified: false,
-        ...noEmailVerificationToken,
-        encryptedPasswordResetToken: Buffer.from('', 'utf-8'),
-        passwordResetExpires: null,
-      });
-    }
+      // Nothing proves that the owner reads the new address, and links sent to the old one must not count for it
+      const emailChanged = changes.email !== undefined && changes.email !== current.email;
+      if (emailChanged) {
+        Object.assign(changes, {
+          emailVerified: false,
+          ...noEmailVerificationToken,
+          encryptedPasswordResetToken: Buffer.from('', 'utf-8'),
+          passwordResetExpires: null,
+        });
+      }
 
-    // Only if the email is still the one compared above: a concurrent change could otherwise keep a verification
-    // that belongs to another address
-    const { affected } = await this.userRepo.update({ id: userId, email: current.email }, changes);
-    if (!affected) {
-      throw new ConflictException('the account changed in the meantime, please try again');
-    }
-    return { user: await this.userRepo.findOneByOrFail({ id: userId }), emailChanged };
+      // Only if the email is still the one compared above: a concurrent change could otherwise keep a verification
+      // that belongs to another address
+      const { affected } = await tx.update(User, { id: userId, email: current.email }, changes);
+      if (!affected) {
+        throw new ConflictException('the account changed in the meantime, please try again');
+      }
+      if (emailChanged && current.emailVerified) {
+        // Invitations to a confirmed former address would otherwise take seats of their own (SaaS mode). Those to an
+        // address that was never confirmed may be someone else's, and they take seats already: they stay
+        await releaseFormerEmailInvites(tx, userId, current.email);
+      }
+      return { user: await tx.findOneByOrFail(User, { id: userId }), emailChanged };
+    });
+  }
+
+  /**
+   * Records that the person accepted these versions of the terms of service and the privacy policy (SaaS mode), checked
+   * as the ones in force by the caller (`acceptedTerms`).
+   */
+  async acceptTerms(userId: string, accepted: { termsVersion: string; privacyVersion: string }): Promise<void> {
+    await this.userRepo.update({ id: userId }, { ...accepted, termsAcceptedAt: new Date() });
   }
 
   /**
@@ -220,33 +303,43 @@ export class UserService {
     await entityManager.increment(User, { id: userId }, 'sessionVersion', 1);
   }
 
+  /**
+   * Deletes the account, unless it is the last admin of a project that other users use. The account's row and then every
+   * project it belongs to are locked before its admin roles are read and the projects' admins counted, as Ever
+   * Platform's deletion path locks them ({@link lockProjectsOf}): a deletion or role change at the same time waits, then
+   * counts what this one left.
+   */
   async deleteAccount(user: User) {
-    const ownedProjects = await this.projectUsersRepo.find({
-      where: { user: { id: user.id }, role: ProjectRole.Admin },
-      relations: ['project'],
-    });
+    await readCommittedTransaction(this.userRepo.manager, async manager => {
+      await lockAccount(manager, user.id);
+      await lockProjectsOf(manager, [user.id]);
+      const memberships = manager.getRepository(ProjectUser);
+      const ownedProjects = await memberships.find({
+        where: { user: { id: user.id }, role: ProjectRole.Admin },
+        relations: ['project'],
+      });
+      const projectIds = ownedProjects.filter(owned => owned.project).map(owned => owned.project.id);
 
-    // Ensure user is not last project admin for any of their projects with other users
-    if (ownedProjects && ownedProjects.length > 0) {
-      for (const ownedProject of ownedProjects) {
-        const projectUsers = await this.projectUsersRepo.find({
-          where: { project: { id: ownedProject.project.id } },
+      // Ensure user is not last project admin for any of their projects with other users
+      for (const projectId of projectIds) {
+        const projectUsers = await memberships.find({
+          where: { project: { id: projectId } },
           relations: ['user'],
         });
 
         const otherUsers = projectUsers.filter(u => u.user.id !== user.id);
 
-        if (otherUsers && otherUsers.length > 0) {
-          const otherAdmins = otherUsers.find(u => u.role === ProjectRole.Admin);
-
-          if (!otherAdmins) {
-            throw new UnprocessableEntityException('cant delete account if last project admin and other users use project');
-          }
+        if (otherUsers.length > 0 && !otherUsers.some(u => u.role === ProjectRole.Admin)) {
+          throw new UnprocessableEntityException('cant delete account if last project admin and other users use project');
         }
       }
-    }
 
-    await this.userRepo.remove(user);
+      // In one transaction with the organization locks: an organization the user owns passes to another member, or the
+      // deletion waits for a transfer (SaaS mode); an organization left with nobody is closed; seats are recounted
+      await deleteAccountsWithOrganizations(manager, [user.id], async tx => {
+        await tx.remove(user);
+      });
+    });
   }
 
   async changePassword(userId: string, oldPassword: string, newPassword: string): Promise<User> {
