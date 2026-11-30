@@ -8,6 +8,12 @@ To download the source code for each release, check out [GitHub](https://github.
 
 ## next
 
+- Export API: `GET /api/v1/projects/:projectId/exports` takes an optional `labelId` and then exports only the terms
+  that carry that label, so a build or CI job can fetch the strings of one feature instead of the whole project. It
+  combines with `untranslated` and `fallbackLocale` (the fallback locale does not bring back terms the label left
+  out). A `labelId` that is not a label id answers 400, and one that is not a label of the project answers 404.
+  Without `labelId` the export is the same as before
+
 - [PR-555:](https://github.com/ever-co/ever-traduora/pull/555) Fix slow flat exports (JSON flat, YAML flat, properties, strings, gettext) for projects with many terms (thanks @joelsoedito)
 
 - SQLite: deleting a term or a locale deletes its translations again. Since two old migrations rebuilt the translation
