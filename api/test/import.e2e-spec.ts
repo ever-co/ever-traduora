@@ -1,6 +1,7 @@
 import { Connection } from 'typeorm';
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
+import { androidXmlParser } from '../src/formatters/android-xml';
 import { jsonFlatExporter } from '../src/formatters/jsonflat';
 import './util';
 import { createAndMigrateApp, createTestProject, signupTestUser, TestingProject, TestingUser } from './util';
@@ -783,6 +784,45 @@ describe('ImportController (e2e)', () => {
         expect(values).toContainEqual({ termId: termIds.get('group.a'), value: 'Öffnen' });
         expect(values).toContainEqual({ termId: termIds.get('group.b'), value: 'Schließen' });
       });
+  });
+
+  it('/api/v1/projects/:projectId/imports (POST) should keep the entities in the attributes of an Android XML inline tag', async () => {
+    const value = 'Go <a href="?a=1&amp;b=2" title="&amp;lt;b&amp;gt;">here</a>';
+    const xml = `<?xml version="1.0" encoding="utf-8"?><resources><string name="link">${value}</string></resources>`;
+
+    await request(app.getHttpServer())
+      .post(`/api/v1/projects/${testProject.id}/imports?locale=de_DE&format=androidxml`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .attach('file', Buffer.from(xml), 'file')
+      .expect(200)
+      .expect({
+        data: {
+          terms: { added: 1, skipped: 0 },
+          translations: { upserted: 1 },
+        },
+      });
+
+    const terms = await request(app.getHttpServer())
+      .get(`/api/v1/projects/${testProject.id}/terms`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .expect(200);
+    const termId = terms.body.data.find(term => term.value === 'link').id;
+
+    await request(app.getHttpServer())
+      .get(`/api/v1/projects/${testProject.id}/translations/de_DE`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .expect(200)
+      .expect(res => {
+        expect(res.body.data.map(translation => ({ termId: translation.termId, value: translation.value }))).toContainEqual({ termId, value });
+      });
+
+    // The exported file reads back as the value that was imported
+    const exported = await request(app.getHttpServer())
+      .get(`/api/v1/projects/${testProject.id}/exports?locale=de_DE&format=androidxml&untranslated=false`)
+      .set('Authorization', `Bearer ${testingUser.accessToken}`)
+      .expect(200);
+    const parsed = await androidXmlParser(Buffer.from(exported.body).toString('utf-8'));
+    expect(parsed.translations.find(t => t.term === 'link')).toEqual({ term: 'link', translation: value });
   });
 
   it('/api/v1/projects/:projectId/imports (POST) should not import if params are missing or invalid', async () => {

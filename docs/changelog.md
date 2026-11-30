@@ -6,6 +6,14 @@ sidebar_label: Changelog
 
 To download the source code for each release, check out [GitHub](https://github.com/ever-co/ever-traduora/releases). Alternatively docker images are available for each release on [Docker Hub](https://cloud.docker.com/u/everco/repository/docker/everco/ever-traduora).
 
+## next
+
+- Android XML import keeps the entities in the attributes of an inline tag: `<a href="?a=1&amp;b=2">here</a>` is
+  stored as it is in the file. Before, it was stored as `<a href="?a=1&b=2">here</a>`, which is not well-formed XML, and
+  `<b title="&amp;lt;b&amp;gt;">` was stored as `<b title="&lt;b&gt;">`, whose title now reads `<b>`. The text in the
+  tag was already kept escaped. `&`, `<` and `>` in an attribute are written as `&amp;`, `&lt;` and `&gt;`, also in a
+  tag nested in another one, and `"` as `&quot;`
+
 ## 0.25.0
 
 Released 2026-11-30.
