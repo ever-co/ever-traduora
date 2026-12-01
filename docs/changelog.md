@@ -39,6 +39,12 @@ To download the source code for each release, check out [GitHub](https://github.
   it changes. The menu buttons no longer share the id `roleSelect`, which the page repeated once per row, and are
   plain buttons (`type="button"`), so they cannot submit a form
 
+- The list of the translations of a locale (`GET /api/v1/projects/:projectId/translations/:localeCode`) answers 404
+  only when the project does not have that locale. Before, a database error while it read the locale or its
+  translations was answered with 404 too, so a client pulling translations took a deadlock or a lost connection for a
+  deleted locale. A deadlock or a lock timeout now answers 503 with `Retry-After`, as on the other routes, and any other
+  database error 500
+
 ## 0.25.0
 
 Released 2026-11-30.
