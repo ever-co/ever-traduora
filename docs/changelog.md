@@ -19,6 +19,7 @@ To download the source code for each release, check out [GitHub](https://github.
   field was read as an unnamed edit field, and a filled one lost even its placeholder. The fields no longer share one
   id, which a project with 100 terms repeated 200 times, and the label filter of the Terms page is named "Filter terms
   by label"
+
 - An import file with a term longer than 255 characters, the most a term can have, is refused with 400 and a message
   that names the term by its first 40 characters, and nothing in it is imported. Before, on Postgres and MySQL the whole
   import failed with 404 "resource not found" without naming the term, which was common with gettext PO files, whose
