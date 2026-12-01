@@ -27,6 +27,11 @@ To download the source code for each release, check out [GitHub](https://github.
   term that SQLite stored already still imports its translations. The web app now shows the reason the API gives for an
   import it refuses, such as the line of a malformed CSV file
 
+- Screen readers name the role menu of each row of the Team and API Keys pages after its member, invite or API client:
+  "Change role of Ada Lovelace, now Editor". Before, every row was read as "Editor, button" with no word of whose role
+  it changes. The menu buttons no longer share the id `roleSelect`, which the page repeated once per row, and are
+  plain buttons (`type="button"`), so they cannot submit a form
+
 ## 0.25.0
 
 Released 2026-11-30.
