@@ -7,6 +7,7 @@ import { NgbPaginationModule } from '@ng-bootstrap/ng-bootstrap';
 import { NgxsModule, Store } from '@ngxs/store';
 import { of, Subscription } from 'rxjs';
 import { environment } from '../../../../environments/environment';
+import { EditableTextComponent } from '../../../shared/components/editable-text/editable-text.component';
 import { ErrorMessageComponent } from '../../../shared/components/error-message/error-message.component';
 import { SearchComponent } from '../../../shared/components/search/search.component';
 import { Label } from '../../models/label';
@@ -324,5 +325,67 @@ describe('TermsListComponent delete buttons', () => {
 
     expect(http.match({ method: 'DELETE', url: `${projectUrl}/terms/t2` }).length).toBe(1);
     expect(http.match({ method: 'DELETE' }).length).toBe(0);
+  }));
+});
+
+describe('TermsListComponent field names', () => {
+  const projectUrl = `${environment.apiEndpoint}/projects/p1`;
+  const terms: Term[] = [
+    { id: 't1', value: 'greeting', context: 'Home page', labels: [] },
+    { id: 't2', value: 'farewell', context: null, labels: [] },
+  ];
+
+  let fixture: ComponentFixture<TermsListComponent>;
+  let http: HttpTestingController;
+
+  // The search box renders the cards with the real editable fields, as a screen reader finds them
+  beforeEach(fakeAsync(() => {
+    TestBed.configureTestingModule({
+      imports: [NgxsModule.forRoot([TermsState, ProjectLabelState]), ReactiveFormsModule, NgbPaginationModule, AllowAllPipe],
+      declarations: [TermsListComponent, SearchComponent, EditableTextComponent],
+      schemas: [NO_ERRORS_SCHEMA],
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+    http = TestBed.inject(HttpTestingController);
+    fixture = TestBed.createComponent(TermsListComponent);
+    Object.defineProperty(fixture.componentInstance, 'project$', { value: of({ id: 'p1' }), configurable: true });
+    fixture.detectChanges();
+    http.expectOne({ method: 'GET', url: `${projectUrl}/terms` }).flush({ data: terms });
+    http.expectOne({ method: 'GET', url: `${projectUrl}/labels` }).flush({ data: [] });
+    // The search box debounces its results
+    tick(100);
+    fixture.detectChanges();
+  }));
+
+  afterEach(() => fixture.destroy());
+
+  const fieldNames = (card: Element): string[] =>
+    Array.from(card.querySelectorAll('textarea'), (field: HTMLTextAreaElement) => field.getAttribute('aria-label'));
+
+  it('names the term and the context field of each term after the term', fakeAsync(() => {
+    const cards: Element[] = Array.from(fixture.nativeElement.querySelectorAll('.card'));
+
+    expect(cards.map(fieldNames)).toEqual([
+      ['Term greeting', 'Context of term greeting'],
+      ['Term farewell', 'Context of term farewell'],
+    ]);
+  }));
+
+  it('gives the fields of two terms distinct names and no shared id', fakeAsync(() => {
+    const fields: HTMLTextAreaElement[] = Array.from(fixture.nativeElement.querySelectorAll('textarea'));
+    const names = fields.map(field => field.getAttribute('aria-label'));
+
+    expect(fields.length).toBe(4);
+    expect(names.every(name => !!name && name.trim().length > 0)).toBeTrue();
+    expect(new Set(names).size).toBe(fields.length);
+    expect(fields.filter(field => field.hasAttribute('id'))).toEqual([]);
+    // The name is on the field itself, not on the element around it
+    expect(fixture.nativeElement.querySelectorAll('app-editable-text[aria-label]').length).toBe(0);
+  }));
+
+  it('names the label filter, whose first option is a value and not a name', fakeAsync(() => {
+    const select: HTMLSelectElement = fixture.nativeElement.querySelector('select');
+
+    expect(select.getAttribute('aria-label')).toBe('Filter terms by label');
   }));
 });

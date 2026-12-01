@@ -14,6 +14,12 @@ To download the source code for each release, check out [GitHub](https://github.
   tag was already kept escaped. `&`, `<` and `>` in an attribute are written as `&amp;`, `&lt;` and `&gt;`, also in a
   tag nested in another one, and `"` as `&quot;`
 
+- Screen readers name the text fields of the Terms and Translations pages after their term: "Term greeting", "Context
+  of term greeting", and "Translation of greeting in fr" (the reference field names its own locale). Before, each
+  field was read as an unnamed edit field, and a filled one lost even its placeholder. The fields no longer share one
+  id, which a project with 100 terms repeated 200 times, and the label filter of the Terms page is named "Filter terms
+  by label"
+
 ## 0.25.0
 
 Released 2026-11-30.

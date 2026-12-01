@@ -33,6 +33,17 @@ describe('EditableTextComponent', () => {
     textarea.blur();
   });
 
+  it('names the field with the given label, and gives it no id that every field on the page would repeat', () => {
+    fixture.componentRef.setInput('ariaLabel', 'Term greeting');
+    fixture.detectChanges();
+
+    expect(textarea.getAttribute('aria-label')).toBe('Term greeting');
+    // A filled field shows no placeholder, so the label is its only name
+    expect(textarea.value).toBe('Hello');
+    expect(textarea.hasAttribute('id')).toBeFalse();
+    expect(fixture.nativeElement.querySelector('#termInputEditable')).toBeNull();
+  });
+
   it('shows Save and Revert when the field gets the focus from the keyboard, not only on a click', fakeAsync(() => {
     textarea.dispatchEvent(new Event('focus'));
     fixture.detectChanges();
