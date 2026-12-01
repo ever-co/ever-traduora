@@ -735,6 +735,138 @@ describe('ImportController (e2e)', () => {
     });
   });
 
+  describe('a translation larger than 65,535 bytes', () => {
+    // On MySQL a translation and its history are TEXT columns, which hold 65,535 bytes of UTF-8. The import refuses a larger
+    // value on every database, so a file imports the same way on each of them
+    const maxBytes = 65535;
+
+    const importInto = (localeCode: string, file: string, query = '') =>
+      request(app.getHttpServer())
+        .post(`/api/v1/projects/${testProject.id}/imports?locale=${localeCode}&format=jsonflat${query}`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .attach('file', Buffer.from(file), 'file');
+
+    const termsOfProject = async () => {
+      const res = await request(app.getHttpServer())
+        .get(`/api/v1/projects/${testProject.id}/terms`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .expect(200);
+      return res.body.data.map(term => term.value).sort();
+    };
+
+    const localesOfProject = async () => {
+      const res = await request(app.getHttpServer())
+        .get(`/api/v1/projects/${testProject.id}/translations`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .expect(200);
+      return res.body.data.map(projectLocale => projectLocale.locale.code).sort();
+    };
+
+    const germanValues = async () => {
+      const res = await request(app.getHttpServer())
+        .get(`/api/v1/projects/${testProject.id}/translations/de_DE`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .expect(200);
+      return new Map<string, string>(res.body.data.map(t => [t.termId, t.value]));
+    };
+
+    const germanHistoryOf = async (termId: string) => {
+      const res = await request(app.getHttpServer())
+        .get(`/api/v1/projects/${testProject.id}/translations/de_DE/history?termId=${termId}`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .expect(200);
+      return res.body.data.map(entry => [entry.revision, entry.previousValue, entry.value]);
+    };
+
+    it('refuses the whole import with a 400 that names the term, and imports nothing', async () => {
+      const longKey = 'legal.license.the.full.text.of.the.license.of.this.app';
+      const value = 'x'.repeat(maxBytes + 1);
+      const file = JSON.stringify({ 'term.one': 'EINS', 'term.new': 'neu', [longKey]: value });
+
+      // Into a locale of the project, and into one the import would add
+      for (const localeCode of ['de_DE', 'nb_NO']) {
+        await importInto(localeCode, file)
+          .expect(400)
+          .expect(res => {
+            expect(res.body.error.code).toEqual('BadRequest');
+            expect(res.body.error.message).toContain('65535 bytes');
+            // Named by its start, cut so the message stays short
+            expect(res.body.error.message).toContain(longKey.slice(0, 40));
+            expect(res.body.error.message).not.toContain(longKey);
+          });
+      }
+
+      expect(await termsOfProject()).toEqual(['term.one', 'term.two']);
+      expect(await localesOfProject()).toEqual(['de_DE', 'fr']);
+      const values = await germanValues();
+      expect(values.get(termOneId)).toBe('eins');
+      expect(values.size).toBe(2);
+      expect(await germanHistoryOf(termOneId)).toEqual([[1, '', 'eins']]);
+    });
+
+    it('counts the size in UTF-8 bytes: 20,000 emoji (80,000 bytes) are refused', async () => {
+      const emoji = '😀'.repeat(20000);
+      expect([...emoji]).toHaveLength(20000);
+      expect(Buffer.byteLength(emoji, 'utf8')).toBe(80000);
+
+      await importInto('de_DE', JSON.stringify({ 'term.smile': emoji }))
+        .expect(400)
+        .expect(res => {
+          expect(res.body.error.code).toEqual('BadRequest');
+          expect(res.body.error.message).toContain('"term.smile"');
+        });
+
+      expect(await termsOfProject()).toEqual(['term.one', 'term.two']);
+    });
+
+    it('imports a translation of exactly 65,535 bytes', async () => {
+      // 16,383 emoji of 4 bytes, and 3 letters
+      const emojiValue = '😀'.repeat(16383) + 'end';
+      expect(Buffer.byteLength(emojiValue, 'utf8')).toBe(maxBytes);
+      const letterValue = 'x'.repeat(maxBytes);
+
+      await importInto('de_DE', JSON.stringify({ 'term.one': emojiValue, 'term.big': letterValue }))
+        .expect(200)
+        .expect(res => {
+          expect(res.body.data.terms.added).toEqual(1);
+          expect(res.body.data.translations.upserted).toEqual(2);
+        });
+
+      const values = await germanValues();
+      expect(values.get(termOneId)).toBe(emojiValue);
+      expect([...values.values()]).toContain(letterValue);
+      expect(await germanHistoryOf(termOneId)).toEqual([
+        [2, 'eins', emojiValue],
+        [1, '', 'eins'],
+      ]);
+    });
+
+    it('skips a larger translation of a filled term when overwrite is false, and imports the rest', async () => {
+      const file = JSON.stringify({ 'term.one': 'x'.repeat(70000), 'term.new': 'neu' });
+
+      await importInto('de_DE', file, '&overwrite=false')
+        .expect(200)
+        .expect({
+          data: {
+            terms: { added: 1, skipped: 1 },
+            translations: { upserted: 1 },
+          },
+        });
+
+      const values = await germanValues();
+      expect(values.get(termOneId)).toBe('eins');
+      expect([...values.values()]).toContain('neu');
+
+      // Without the option the import would write that value, and is refused
+      await importInto('de_DE', file)
+        .expect(400)
+        .expect(res => {
+          expect(res.body.error.message).toContain('"term.one"');
+        });
+      expect((await germanValues()).get(termOneId)).toBe('eins');
+    });
+  });
+
   it('/api/v1/projects/:projectId/imports (POST) should not count an existing locale again when importing new terms into it', async () => {
     const project = await createTestProject(app, testingUser);
     const sixtyTerms = (await jsonFlatExporter({
