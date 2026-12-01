@@ -6,7 +6,7 @@
       <div class="filter-container">
         <div class="label-filter">
           <div class="label-filter__select">
-            <select id="labelFilter" class="form-control" [formControl]="labelFilterControl">
+            <select id="labelFilter" class="form-control" aria-label="Filter terms by label" [formControl]="labelFilterControl">
               <option value="" selected>Filter by Label</option>
               <option *ngFor="let label of projectLabels$ | async" [value]="label.id">
                 {{ label.value }}
@@ -27,6 +27,7 @@
                 class="flex-1"
                 [readOnly]="!(true | can: 'EditTerm' | async)"
                 [value]="term.value"
+                [ariaLabel]="'Term ' + term.value"
                 placeholder="Terms cannot be empty"
                 [allowEmpty]="false"
                 showLength="true"
@@ -37,6 +38,7 @@
                 class="flex-1"
                 [readOnly]="!(true | can: 'EditTerm' | async)"
                 [value]="term.context"
+                [ariaLabel]="'Context of term ' + term.value"
                 [allowEmpty]="true"
                 showLength="true"
                 (save)="updateTerm(project.id, term.id, term.value, $event)"

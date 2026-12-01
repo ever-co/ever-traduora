@@ -304,6 +304,24 @@ describe('TranslationsListComponent', () => {
     fixture.destroy();
   }));
 
+  it('names the translation field and the reference field after the term and their locale', fakeAsync(() => {
+    render();
+    const names = (): string[] =>
+      Array.from(fixture.nativeElement.querySelectorAll('textarea'), (field: HTMLTextAreaElement) => field.getAttribute('aria-label'));
+
+    expect(names()).toEqual(['Translation of greeting in en', 'Translation of greeting in de']);
+    expect(Array.from(fixture.nativeElement.querySelectorAll('textarea[id]'))).toEqual([]);
+
+    // The same fields now show the term in other locales
+    fixture.componentInstance.currentLocale$ = of(fr);
+    fixture.detectChanges();
+    referenceLocale.next(en);
+    fixture.detectChanges();
+
+    expect(names()).toEqual(['Translation of greeting in fr', 'Translation of greeting in en']);
+    fixture.destroy();
+  }));
+
   it('renders a labelled copy button and a status region for both cells', fakeAsync(() => {
     render();
 
