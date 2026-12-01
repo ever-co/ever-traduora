@@ -97,9 +97,15 @@ export function errorToMessage(error: any, action = ''): string {
     );
   } else if (domainCode === 'BadRequest') {
     switch (action) {
-      case 'ImportLocale':
+      case 'ImportLocale': {
+        // The API names what to fix: the line the parser cannot read, or a term that is too long
+        const message = get(error, 'error.error.message');
+        if (typeof message === 'string' && message.trim()) {
+          return message;
+        }
         // tslint:disable-next-line:max-line-length
         return 'The file that you are trying to import is either malformed or not the right format, please check that it is valid before trying again.';
+      }
       default:
         return 'Bad request, please check your values and try again.';
     }

@@ -51,6 +51,9 @@ import { lockOrganizationForStrings } from '../services/organization/organizatio
 import { assertProjectStrings, recountStrings } from '../services/organization/organization-usage';
 import { Access } from '../access/access.decorator';
 
+/** The most characters a term can have: the term column is varchar(255), and the term routes take no more. */
+const MAX_TERM_LENGTH = 255;
+
 @Controller('api/v1/projects/:projectId/imports')
 @ApiTags('Imports')
 export class ImportController {
@@ -149,6 +152,11 @@ export class ImportController {
         // Resolve which terms / translations to add or update
         const termsToAdd = this.determineTermsToAdd(existingTerms, incoming.translations, membership.project);
 
+        // Before any term is written (the transaction undoes the locale created above): Postgres and MySQL refuse a longer
+        // term, which would fail the whole import later without naming the term at fault. Only the terms the import adds:
+        // a longer term that SQLite stored before this check keeps its translations importable
+        this.assertTermLengths(termsToAdd);
+
         // Check the plan limit against the counts as they stand inside this transaction (the project is locked, and the
         // locale is already counted if this import created it), so no locale is counted twice
         const project = await entityManager.findOneOrFail(Project, { where: { id: membership.project.id }, relations: ['plan'] });
@@ -236,6 +244,19 @@ export class ImportController {
       } else {
         throw new NotFoundException();
       }
+    }
+  }
+
+  /**
+   * Refuses an import that adds a term longer than the term column holds, naming the first such term by its start. Counted in
+   * characters (code points), as the databases count them: a term of 255 emoji is 510 UTF-16 code units, and fits.
+   */
+  private assertTermLengths(termsToAdd: Term[]): void {
+    // A string of at most 255 code units has at most 255 code points: only longer ones are counted
+    const tooLong = termsToAdd.find(term => term.value.length > MAX_TERM_LENGTH && [...term.value].length > MAX_TERM_LENGTH);
+    if (tooLong) {
+      const start = [...tooLong.value].slice(0, 40).join('');
+      throw new MalformedImportException(`The term "${start}…" is longer than ${MAX_TERM_LENGTH} characters`);
     }
   }
 
