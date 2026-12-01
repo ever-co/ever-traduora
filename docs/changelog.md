@@ -20,6 +20,13 @@ To download the source code for each release, check out [GitHub](https://github.
   id, which a project with 100 terms repeated 200 times, and the label filter of the Terms page is named "Filter terms
   by label"
 
+- An import file with a term longer than 255 characters, the most a term can have, is refused with 400 and a message
+  that names the term by its first 40 characters, and nothing in it is imported. Before, on Postgres and MySQL the whole
+  import failed with 404 "resource not found" without naming the term, which was common with gettext PO files, whose
+  keys are the source sentences; on SQLite the term was stored, and its context could not be saved afterwards. Such a
+  term that SQLite stored already still imports its translations. The web app now shows the reason the API gives for an
+  import it refuses, such as the line of a malformed CSV file
+
 ## 0.25.0
 
 Released 2026-11-30.
