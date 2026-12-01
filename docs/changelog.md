@@ -20,6 +20,11 @@ To download the source code for each release, check out [GitHub](https://github.
   id, which a project with 100 terms repeated 200 times, and the label filter of the Terms page is named "Filter terms
   by label"
 
+- Screen readers name the role menu of each row of the Team and API Keys pages after its member, invite or API client:
+  "Change role of Ada Lovelace, now Editor". Before, every row was read as "Editor, button" with no word of whose role
+  it changes. The menu buttons no longer share the id `roleSelect`, which the page repeated once per row, and are
+  plain buttons (`type="button"`), so they cannot submit a form
+
 ## 0.25.0
 
 Released 2026-11-30.

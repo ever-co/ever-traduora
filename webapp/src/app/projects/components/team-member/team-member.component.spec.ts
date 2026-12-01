@@ -5,7 +5,7 @@ import { ProjectUser } from '../../models/project-user';
 import { TeamMemberComponent } from './team-member.component';
 
 describe('TeamMemberComponent', () => {
-  const render = (canDelete: boolean): ComponentFixture<TeamMemberComponent> => {
+  const render = (canDelete: boolean, canEdit = false): ComponentFixture<TeamMemberComponent> => {
     TestBed.configureTestingModule({ declarations: [TeamMemberComponent], schemas: [NO_ERRORS_SCHEMA] });
     const fixture = TestBed.createComponent(TeamMemberComponent);
     const user = new ProjectUser();
@@ -15,6 +15,7 @@ describe('TeamMemberComponent', () => {
     user.role = ProjectRole.Editor;
     fixture.componentInstance.user = user;
     fixture.componentInstance.canDelete = canDelete;
+    fixture.componentInstance.canEdit = canEdit;
     fixture.detectChanges();
     return fixture;
   };
@@ -43,5 +44,17 @@ describe('TeamMemberComponent', () => {
     const fixture = render(false);
 
     expect(fixture.nativeElement.querySelector('button')).toBeNull();
+  });
+
+  it('names the role menu button after the member and their role, and gives it no id that every row would repeat', () => {
+    const fixture = render(false, true);
+    const toggle: HTMLButtonElement = fixture.nativeElement.querySelector('button[ngbDropdownToggle]');
+
+    expect(toggle).not.toBeNull();
+    expect(toggle.textContent.trim()).toBe('Editor');
+    expect(toggle.getAttribute('aria-label')).toBe('Change role of Ada Lovelace, now Editor');
+    expect(toggle.getAttribute('type')).toBe('button');
+    expect(toggle.hasAttribute('id')).toBeFalse();
+    expect(fixture.nativeElement.querySelector('#roleSelect')).toBeNull();
   });
 });
