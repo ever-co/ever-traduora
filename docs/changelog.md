@@ -40,8 +40,8 @@ To download the source code for each release, check out [GitHub](https://github.
   plain buttons (`type="button"`), so they cannot submit a form
 
 - The list of the translations of a locale (`GET /api/v1/projects/:projectId/translations/:localeCode`) answers 404
-  from its locale lookup only when the project does not have that locale (a missing or inaccessible project is
-  still refused with 404 by the access check before that). Before, a database error while it read the locale or its
+  from its locale lookup only when the project does not have that locale (the access check still refuses a missing
+  or inaccessible project before that: 404, or 403 `organization_suspended` for a suspended organization). Before, a database error while it read the locale or its
   translations was answered with 404 too, so a client pulling translations took a deadlock or a lost connection for a
   deleted locale. A deadlock or a lock timeout now answers 503 with `Retry-After`, as on the other routes, and any other
   database error 500
