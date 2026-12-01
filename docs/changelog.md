@@ -27,6 +27,13 @@ To download the source code for each release, check out [GitHub](https://github.
   term that SQLite stored already still imports its translations. The web app now shows the reason the API gives for an
   import it refuses, such as the line of a malformed CSV file
 
+- An import file with a translation larger than 65,535 bytes in UTF-8, the most MySQL stores, is refused with 400 and
+  a message that names its term by its first 40 characters, and nothing in it is imported. Before, on MySQL the whole
+  import failed with 404 "resource not found" without naming the term; on SQLite and Postgres the value was stored. The
+  size is counted in bytes: 20,000 emoji are 80,000 bytes. The check applies on every database, so a file imports the
+  same way on each, and a translation the import does not write (a filled one, with overwrite set to false) is not
+  checked
+
 - Screen readers name the role menu of each row of the Team and API Keys pages after its member, invite or API client:
   "Change role of Ada Lovelace, now Editor". Before, every row was read as "Editor, button" with no word of whose role
   it changes. The menu buttons no longer share the id `roleSelect`, which the page repeated once per row, and are
