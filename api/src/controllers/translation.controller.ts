@@ -169,33 +169,31 @@ export default class TranslationController {
     const user = this.auth.getRequestUserOrClient(req);
     const membership = await this.auth.authorizeProjectAction(user, projectId, ProjectAction.ViewTranslation);
 
-    try {
-      // Ensure locale is requested project locale
-      const projectLocale = await this.projectLocaleRepo.findOneOrFail({
-        where: {
-          project: { id: membership.project.id },
-          locale: {
-            code: localeCode,
-          },
+    // Ensure locale is requested project locale
+    const projectLocale = await this.projectLocaleRepo.findOne({
+      where: {
+        project: { id: membership.project.id },
+        locale: {
+          code: localeCode,
         },
-      });
-      try {
-        const translations = await this.translationRepo.find({
-          where: {
-            projectLocale: {
-              id: projectLocale.id,
-            },
-          },
-          relations: ['term', 'labels'],
-        });
-        const result = translations.filter(t => !!t.term).map(t => ({ termId: t.term.id, value: t.value, labels: t.labels, date: t.date }));
-        return { data: result };
-      } catch (error) {
-        throw new NotFoundException('project translation not found');
-      }
-    } catch (error) {
+      },
+    });
+    if (!projectLocale) {
       throw new NotFoundException('project locale not found');
     }
+
+    // A database failure is not "not found": it keeps its own answer (a deadlock is a retryable 503, not a 404 that
+    // makes a client believe the locale is gone)
+    const translations = await this.translationRepo.find({
+      where: {
+        projectLocale: {
+          id: projectLocale.id,
+        },
+      },
+      relations: ['term', 'labels'],
+    });
+    const result = translations.filter(t => !!t.term).map(t => ({ termId: t.term.id, value: t.value, labels: t.labels, date: t.date }));
+    return { data: result };
   }
 
   @Access('project:EditTranslation')
