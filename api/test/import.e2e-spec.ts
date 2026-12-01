@@ -606,6 +606,101 @@ describe('ImportController (e2e)', () => {
       });
   });
 
+  describe('a term longer than 255 characters', () => {
+    // The term column holds 255 characters: Postgres and MySQL refuse a longer value, and the term routes refuse it too
+    const termsOfProject = async () => {
+      const res = await request(app.getHttpServer())
+        .get(`/api/v1/projects/${testProject.id}/terms`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .expect(200);
+      return res.body.data.map(term => term.value).sort();
+    };
+
+    it('refuses the whole import with a 400 that names the term, and imports nothing', async () => {
+      const longTerm = 'long.key.' + 'x'.repeat(247);
+      expect(longTerm).toHaveLength(256);
+      const file = JSON.stringify({ 'term.ok': 'fine', [longTerm]: 'too long' });
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/projects/${testProject.id}/imports?locale=de_DE&format=jsonflat`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .attach('file', Buffer.from(file), 'file')
+        .expect(400)
+        .expect(res => {
+          expect(res.body.error.code).toEqual('BadRequest');
+          expect(res.body.error.message).toContain('255');
+          // Named by its start, cut so the message stays short
+          expect(res.body.error.message).toContain(longTerm.slice(0, 40));
+          expect(res.body.error.message).not.toContain(longTerm);
+        });
+
+      expect(await termsOfProject()).toEqual(['term.one', 'term.two']);
+    });
+
+    it('imports a term of exactly 255 characters, counted as code points', async () => {
+      const longTerm = 'long.key.' + 'x'.repeat(246);
+      expect(longTerm).toHaveLength(255);
+      // 255 characters, 510 UTF-16 code units
+      const emojiTerm = 'emoji.' + '😀'.repeat(249);
+      expect([...emojiTerm]).toHaveLength(255);
+      const file = JSON.stringify({ [longTerm]: 'lang', [emojiTerm]: 'smile' });
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/projects/${testProject.id}/imports?locale=de_DE&format=jsonflat`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .attach('file', Buffer.from(file), 'file')
+        .expect(200)
+        .expect(res => {
+          expect(res.body.data.terms.added).toEqual(2);
+        });
+
+      expect(await termsOfProject()).toEqual([emojiTerm, longTerm, 'term.one', 'term.two'].sort());
+    });
+
+    it('refuses a gettext PO file whose source sentence (the msgid) is longer than 255 characters', async () => {
+      const sentence = 'In gettext the source sentence is the key of an entry, so a long sentence makes a long key. '.repeat(3).slice(0, 256);
+      expect(sentence).toHaveLength(256);
+      const poWith = (msgid: string) =>
+        [
+          'msgid ""',
+          'msgstr ""',
+          '"Content-Type: text/plain; charset=UTF-8\\n"',
+          '',
+          'msgid "Save"',
+          'msgstr "Speichern"',
+          '',
+          `msgid "${msgid}"`,
+          'msgstr "Dieser Satz ist der Schlüssel"',
+          '',
+        ].join('\n');
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/projects/${testProject.id}/imports?locale=de_DE&format=po`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .attach('file', Buffer.from(poWith(sentence)), 'file')
+        .expect(400)
+        .expect(res => {
+          expect(res.body.error.code).toEqual('BadRequest');
+          expect(res.body.error.message).toContain('255');
+          expect(res.body.error.message).toContain(sentence.slice(0, 40));
+        });
+
+      expect(await termsOfProject()).toEqual(['term.one', 'term.two']);
+
+      // One character shorter, the same file imports
+      await request(app.getHttpServer())
+        .post(`/api/v1/projects/${testProject.id}/imports?locale=de_DE&format=po`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .attach('file', Buffer.from(poWith(sentence.slice(0, 255))), 'file')
+        .expect(200)
+        .expect(res => {
+          expect(res.body.data.terms.added).toEqual(2);
+        });
+
+      expect(await termsOfProject()).toEqual(['Save', sentence.slice(0, 255), 'term.one', 'term.two'].sort());
+    });
+  });
+
   it('/api/v1/projects/:projectId/imports (POST) should not count an existing locale again when importing new terms into it', async () => {
     const project = await createTestProject(app, testingUser);
     const sixtyTerms = (await jsonFlatExporter({

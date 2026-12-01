@@ -51,6 +51,9 @@ import { lockOrganizationForStrings } from '../services/organization/organizatio
 import { assertProjectStrings, recountStrings } from '../services/organization/organization-usage';
 import { Access } from '../access/access.decorator';
 
+/** The most characters a term can have: the term column is varchar(255), and the term routes take no more. */
+const MAX_TERM_LENGTH = 255;
+
 @Controller('api/v1/projects/:projectId/imports')
 @ApiTags('Imports')
 export class ImportController {
@@ -91,6 +94,10 @@ export class ImportController {
       const contents = file.buffer.toString('utf-8') as string;
 
       const incoming = await this.parse(query.format, contents);
+
+      // Before anything is written: Postgres and MySQL refuse a longer term, which would fail the whole import later
+      // without naming the term at fault
+      this.assertTermLengths(incoming.translations);
 
       // Other databases than SQLite (which runs one transaction at a time): the locale stays locked until the import
       // commits, and edits of its translations wait for that, so the values and change numbers the import reads are
@@ -236,6 +243,19 @@ export class ImportController {
       } else {
         throw new NotFoundException();
       }
+    }
+  }
+
+  /**
+   * Refuses an import with a term longer than the term column holds, naming the first such term by its start. Counted in
+   * characters (code points), as the databases count them: a term of 255 emoji is 510 UTF-16 code units, and fits.
+   */
+  private assertTermLengths(incomingItems: IntermediateTranslation[]): void {
+    // A string of at most 255 code units has at most 255 code points: only longer ones are counted
+    const tooLong = incomingItems.find(item => item.term.length > MAX_TERM_LENGTH && [...item.term].length > MAX_TERM_LENGTH);
+    if (tooLong) {
+      const start = [...tooLong.term].slice(0, 40).join('');
+      throw new MalformedImportException(`The term "${start}…" is longer than ${MAX_TERM_LENGTH} characters`);
     }
   }
 
