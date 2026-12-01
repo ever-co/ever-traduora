@@ -44,7 +44,8 @@ To download the source code for each release, check out [GitHub](https://github.
   or inaccessible project before that: 404, or 403 `organization_suspended` for a suspended organization). Before, a database error while it read the locale or its
   translations was answered with 404 too, so a client pulling translations took a deadlock or a lost connection for a
   deleted locale. A deadlock or a lock timeout now answers 503 with `Retry-After`, as on the other routes, and any other
-  database error 500
+  database error goes to the shared exception filter: 500, unless the filter maps it to another status (409 for a
+  duplicate key, 404 for a malformed UUID on PostgreSQL)
 
 ## 0.25.0
 
