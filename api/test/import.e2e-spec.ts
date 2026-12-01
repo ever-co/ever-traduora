@@ -3,6 +3,8 @@ import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { androidXmlParser } from '../src/formatters/android-xml';
 import { jsonFlatExporter } from '../src/formatters/jsonflat';
+import { Term } from '../src/entity/term.entity';
+import { DbType, isDbType } from '../src/utils/database-type-helper';
 import './util';
 import { createAndMigrateApp, createTestProject, signupTestUser, TestingProject, TestingUser } from './util';
 
@@ -698,6 +700,38 @@ describe('ImportController (e2e)', () => {
         });
 
       expect(await termsOfProject()).toEqual(['Save', sentence.slice(0, 255), 'term.one', 'term.two'].sort());
+    });
+
+    // SQLite does not limit the column: an import before the check stored such a term, and its translations stay importable
+    (isDbType(DbType.BETTER_SQLITE3) ? it : it.skip)('imports the translation of a longer term that is stored already (SQLite)', async () => {
+      const storedTerm = 'stored.key.' + 'x'.repeat(290);
+      await app
+        .get(Connection)
+        .getRepository(Term)
+        .save({ value: storedTerm, project: { id: testProject.id } });
+      const newTerm = 'new.key.' + 'y'.repeat(290);
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/projects/${testProject.id}/imports?locale=de_DE&format=jsonflat`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .attach('file', Buffer.from(JSON.stringify({ [storedTerm]: 'lang', 'term.ok': 'fine' })), 'file')
+        .expect(200)
+        .expect(res => {
+          expect(res.body.data.terms.added).toEqual(1);
+          expect(res.body.data.translations.upserted).toEqual(2);
+        });
+
+      // A longer term the import would add is still refused, and named
+      await request(app.getHttpServer())
+        .post(`/api/v1/projects/${testProject.id}/imports?locale=de_DE&format=jsonflat`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .attach('file', Buffer.from(JSON.stringify({ [storedTerm]: 'lang', [newTerm]: 'neu' })), 'file')
+        .expect(400)
+        .expect(res => {
+          expect(res.body.error.message).toContain(newTerm.slice(0, 40));
+        });
+
+      expect(await termsOfProject()).toEqual([storedTerm, 'term.ok', 'term.one', 'term.two']);
     });
   });
 

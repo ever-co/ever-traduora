@@ -95,10 +95,6 @@ export class ImportController {
 
       const incoming = await this.parse(query.format, contents);
 
-      // Before anything is written: Postgres and MySQL refuse a longer term, which would fail the whole import later
-      // without naming the term at fault
-      this.assertTermLengths(incoming.translations);
-
       // Other databases than SQLite (which runs one transaction at a time): the locale stays locked until the import
       // commits, and edits of its translations wait for that, so the values and change numbers the import reads are
       // still the latest when it writes its history. Read committed (Postgres' default) makes MySQL read them as of the
@@ -155,6 +151,11 @@ export class ImportController {
 
         // Resolve which terms / translations to add or update
         const termsToAdd = this.determineTermsToAdd(existingTerms, incoming.translations, membership.project);
+
+        // Before any term is written (the transaction undoes the locale created above): Postgres and MySQL refuse a longer
+        // term, which would fail the whole import later without naming the term at fault. Only the terms the import adds:
+        // a longer term that SQLite stored before this check keeps its translations importable
+        this.assertTermLengths(termsToAdd);
 
         // Check the plan limit against the counts as they stand inside this transaction (the project is locked, and the
         // locale is already counted if this import created it), so no locale is counted twice
@@ -247,14 +248,14 @@ export class ImportController {
   }
 
   /**
-   * Refuses an import with a term longer than the term column holds, naming the first such term by its start. Counted in
+   * Refuses an import that adds a term longer than the term column holds, naming the first such term by its start. Counted in
    * characters (code points), as the databases count them: a term of 255 emoji is 510 UTF-16 code units, and fits.
    */
-  private assertTermLengths(incomingItems: IntermediateTranslation[]): void {
+  private assertTermLengths(termsToAdd: Term[]): void {
     // A string of at most 255 code units has at most 255 code points: only longer ones are counted
-    const tooLong = incomingItems.find(item => item.term.length > MAX_TERM_LENGTH && [...item.term].length > MAX_TERM_LENGTH);
+    const tooLong = termsToAdd.find(term => term.value.length > MAX_TERM_LENGTH && [...term.value].length > MAX_TERM_LENGTH);
     if (tooLong) {
-      const start = [...tooLong.term].slice(0, 40).join('');
+      const start = [...tooLong.value].slice(0, 40).join('');
       throw new MalformedImportException(`The term "${start}…" is longer than ${MAX_TERM_LENGTH} characters`);
     }
   }
