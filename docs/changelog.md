@@ -8,6 +8,11 @@ To download the source code for each release, check out [GitHub](https://github.
 
 ## next
 
+- Editing a translation (`PATCH /api/v1/projects/:projectId/translations/:localeCode`) answers 404 only when the
+  project does not have the locale or the term. Before, any error while looking them up was reported as 404 "not
+  found", so a database outage or deadlock during an edit looked like a missing term. Such an error now reaches the
+  exception filter, which answers 500, or 503 with `Retry-After` for a deadlock or lock timeout
+
 - Android XML import keeps the entities in the attributes of an inline tag: `<a href="?a=1&amp;b=2">here</a>` is
   stored as it is in the file. Before, it was stored as `<a href="?a=1&b=2">here</a>`, which is not well-formed XML, and
   `<b title="&amp;lt;b&amp;gt;">` was stored as `<b title="&lt;b&gt;">`, whose title now reads `<b>`. The text in the
