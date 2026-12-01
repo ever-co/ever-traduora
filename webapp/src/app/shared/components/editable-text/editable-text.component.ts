@@ -19,6 +19,10 @@ export class EditableTextComponent implements OnChanges {
   @Input()
   placeholder = '';
 
+  /** The name of the field for screen readers, e.g. the term it holds: a filled field shows no placeholder. */
+  @Input()
+  ariaLabel: string | undefined;
+
   @Input()
   allowEmpty = true;
 
