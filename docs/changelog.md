@@ -8,6 +8,12 @@ To download the source code for each release, check out [GitHub](https://github.
 
 ## next
 
+- Export API: `GET /api/v1/projects/:projectId/exports` takes an optional `translatedOnly=true` and then leaves out
+  the terms that have no translation, instead of exporting them with an empty value. An app that falls back to another
+  language at runtime needs the key to be absent: an empty string would hide the fallback. It is applied after
+  `fallbackLocale`, so a value the fallback brought in is kept, and it combines with `labelId`. Combined with
+  `untranslated=true` it answers 400, as the two keep opposite sets of terms. Without it the export is the same as before
+
 - Editing a translation (`PATCH /api/v1/projects/:projectId/translations/:localeCode`) answers 404 only when the
   project does not have the locale or the term. Before, any error while looking them up was reported as 404 "not
   found", so a database outage or deadlock during an edit looked like a missing term. Such an error now reaches the

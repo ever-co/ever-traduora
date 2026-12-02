@@ -581,6 +581,83 @@ describe('ExportController (e2e)', () => {
     });
   });
 
+  describe('translatedOnly', () => {
+    const exportFlat = async (query: string): Promise<Record<string, string>> => {
+      const res = await request(app.getHttpServer())
+        .get(`/api/v1/projects/${testProject.id}/exports?format=jsonflat&${query}`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .expect(200);
+      return JSON.parse(Buffer.from(res.body).toString('utf-8'));
+    };
+
+    beforeEach(async () => {
+      // term.two is empty in de_DE, and term.one is not
+      await request(app.getHttpServer())
+        .patch(`/api/v1/projects/${testProject.id}/translations/de_DE`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .send({ termId: termTwoId, value: '' })
+        .expect(200);
+    });
+
+    it('should leave out the terms without a translation', async () => {
+      expect(await exportFlat('locale=de_DE&translatedOnly=true')).toEqual({ 'term.one': 'eins' });
+    });
+
+    it('should keep the empty terms when it is absent or false', async () => {
+      const both = { 'term.one': 'eins', 'term.two': '' };
+      expect(await exportFlat('locale=de_DE')).toEqual(both);
+      expect(await exportFlat('locale=de_DE&translatedOnly=false')).toEqual(both);
+    });
+
+    it('should leave out a term without a translation row', async () => {
+      await request(app.getHttpServer())
+        .post(`/api/v1/projects/${testProject.id}/imports?locale=de_DE&format=jsonflat`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .attach('file', Buffer.from(JSON.stringify({ greeting: 'Hallo' })), 'file')
+        .expect(200);
+
+      // "greeting" has no row for fr, and term.two is empty there
+      await request(app.getHttpServer())
+        .patch(`/api/v1/projects/${testProject.id}/translations/fr`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .send({ termId: termTwoId, value: '' })
+        .expect(200);
+
+      // Exact equality: a translation dropped by mistake must fail here, not only an empty one kept by mistake
+      expect(await exportFlat('locale=fr')).toEqual({ greeting: '', 'term.one': 'un', 'term.two': '' });
+      expect(await exportFlat('locale=fr&translatedOnly=true')).toEqual({ 'term.one': 'un' });
+    });
+
+    it('should keep every translated term when none is empty', async () => {
+      await request(app.getHttpServer())
+        .patch(`/api/v1/projects/${testProject.id}/translations/de_DE`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .send({ termId: termTwoId, value: 'zwei' })
+        .expect(200);
+
+      expect(await exportFlat('locale=de_DE&translatedOnly=true')).toEqual({ 'term.one': 'eins', 'term.two': 'zwei' });
+    });
+
+    it('should keep what the fallback locale fills in and leave out what is still empty', async () => {
+      await request(app.getHttpServer())
+        .post(`/api/v1/projects/${testProject.id}/translations`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .send({ code: 'nl' })
+        .expect(201);
+
+      // nl has nothing: term.one comes from de_DE, term.two is empty in both
+      expect(await exportFlat('locale=nl&fallbackLocale=de_DE&translatedOnly=true')).toEqual({ 'term.one': 'eins' });
+    });
+
+    it('should answer 400 when combined with untranslated=true', async () => {
+      await request(app.getHttpServer())
+        .get(`/api/v1/projects/${testProject.id}/exports?locale=de_DE&format=jsonflat&translatedOnly=true&untranslated=true`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .expect(400);
+      expect(await exportFlat('locale=de_DE&translatedOnly=true&untranslated=false')).toEqual({ 'term.one': 'eins' });
+    });
+  });
+
   it('/api/v1/projects/:projectId/exports (GET) should send an ETag and answer a matching If-None-Match with an empty 304', async () => {
     const url = `/api/v1/projects/${testProject.id}/exports?locale=de_DE&format=jsonflat&untranslated=false`;
     const get = (ifNoneMatch?: string) => {

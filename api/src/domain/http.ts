@@ -851,6 +851,15 @@ export class ExportQuery {
   @IsOptional()
   untranslated: boolean;
 
+  @IsBoolean()
+  @Transform(({ value }) => value === 'true' || value === true)
+  @ApiPropertyOptional({
+    description:
+      'Leave out the terms that have no translation (after the fallback locale is applied), instead of exporting them with an empty value, so that an app falls back to another language at runtime. Cannot be combined with untranslated=true. Default false.',
+  })
+  @IsOptional()
+  translatedOnly?: boolean;
+
   @IsUUID()
   @ApiPropertyOptional({
     description: 'Export only the terms that carry this label of the project (e.g. the strings of one feature). Absent exports every term.',

@@ -51,7 +51,8 @@ export class ExportsController {
   @ApiResponse({ status: HttpStatus.NOT_MODIFIED, description: 'The If-None-Match header matches the current export, so no body is sent' })
   @ApiResponse({
     status: HttpStatus.BAD_REQUEST,
-    description: 'Bad request, or the format cannot hold some terms of the project: the error message then names them',
+    description:
+      'Bad request (e.g. translatedOnly together with untranslated=true), or the format cannot hold some terms of the project: the error message then names them',
   })
   @ApiResponse({ status: HttpStatus.NOT_FOUND, description: 'Project, locale or label (labelId) not found' })
   @ApiResponse({ status: HttpStatus.UNAUTHORIZED, description: 'Unauthorized' })
@@ -61,6 +62,11 @@ export class ExportsController {
 
     if (!query.locale) {
       throw new BadRequestException('locale is a required param');
+    }
+
+    if (query.translatedOnly && query.untranslated) {
+      // The two filters keep opposite sets of terms: the export would always be empty
+      throw new BadRequestException('translatedOnly cannot be combined with untranslated=true');
     }
 
     // Ensure locale is requested project locale
@@ -164,6 +170,11 @@ export class ExportsController {
           translations: mergeWithFallback(fallbackTermsWithTranslationsMapped, translated),
         };
       }
+    }
+
+    if (query.translatedOnly) {
+      // Applied last, so a value the fallback locale brought in is kept and only what is still empty is left out
+      exported = { iso: exported.iso, translations: exported.translations.filter(t => t.translation !== '') };
     }
 
     const serialized = await this.dump(query.format, exported);
