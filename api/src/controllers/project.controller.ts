@@ -205,10 +205,14 @@ export default class ProjectController {
     await readCommittedTransaction(this.projects.manager, async tx => {
       // The global lock order: the account (its project count changes below), the project (deleted), the organization
       await lockAccounts(tx, [user.id]);
-      await this.projects.delete(tx, project.organizationId, projectId);
+      const deleted = await this.projects.delete(tx, project.organizationId, projectId);
 
-      // One less, relative to the row as it is now (never below 0): parallel deletes each take one off
-      await tx.decrement(User, { id: user.id, numProjectsCreated: MoreThan(0) }, 'numProjectsCreated', 1);
+      // One less, relative to the row as it is now (never below 0): parallel deletes of different projects each take
+      // one off. Only the request that deleted the project counts it: a repeated delete of the same project (it waited
+      // for the first one, then found nothing to delete) must not take a second one off.
+      if (deleted) {
+        await tx.decrement(User, { id: user.id, numProjectsCreated: MoreThan(0) }, 'numProjectsCreated', 1);
+      }
 
       // SaaS mode: the organization's cached counters lose the project's strings and its pending invitations
       const organization = await lockOrganizationForStrings(tx, project);

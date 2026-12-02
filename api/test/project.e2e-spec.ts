@@ -269,6 +269,18 @@ describe('ProjectController (e2e)', () => {
     expect(await countedProjects(testingUser)).toBe(1);
   });
 
+  it('/api/v1/projects/:projectId (DELETE) should count a project once when it is deleted by parallel requests', async () => {
+    const created = [await createProject(testingUser), await createProject(testingUser), await createProject(testingUser)];
+    const projectId = created[0].body.data.id;
+
+    await Promise.all(
+      Array.from({ length: 3 }, () =>
+        request(app.getHttpServer()).delete(`/api/v1/projects/${projectId}`).set('Authorization', `Bearer ${testingUser.accessToken}`),
+      ),
+    );
+    expect(await countedProjects(testingUser)).toBe(2);
+  });
+
   it('/api/v1/projects/:projectId (PATCH) should update a project', async () => {
     let projectId;
 
