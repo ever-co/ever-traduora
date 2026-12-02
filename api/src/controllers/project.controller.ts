@@ -14,7 +14,7 @@ import {
   Req,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Repository } from 'typeorm';
+import { In, LessThan, MoreThan, Repository } from 'typeorm';
 import { config } from '../config';
 import { ProjectAction } from '../domain/actions';
 import { isImplicitProjectAdmin, OrganizationAction } from '../domain/organization-actions';
@@ -133,6 +133,14 @@ export default class ProjectController {
     await this.auth.authorizeOrganizationAction(user, organizationId, OrganizationAction.CreateProject);
 
     const result = await readCommittedTransaction(this.projects.manager, async tx => {
+      // The project is counted first, and only while under the limit: the check on the row read at the start of the
+      // request can be out of date, this one is made by the database on the current row (the first lock of the global
+      // order: the account). Parallel creates cannot all pass it.
+      const counted = await tx.increment(User, { id: user.id, numProjectsCreated: LessThan(config.maxProjectsPerUser) }, 'numProjectsCreated', 1);
+      if (!counted.affected) {
+        throw new TooManyRequestsException('Too many projects for a single user, please contact support to request a limit increase');
+      }
+
       let project = this.projects.build(fields, organizationId);
       project = await tx.save(project);
 
@@ -145,8 +153,6 @@ export default class ProjectController {
       project.plan = defaultPlan;
 
       await tx.save(project);
-      user.numProjectsCreated += 1;
-      await tx.update(User, { id: user.id }, { numProjectsCreated: user.numProjectsCreated });
 
       return membership;
     });
@@ -201,12 +207,8 @@ export default class ProjectController {
       await lockAccounts(tx, [user.id]);
       await this.projects.delete(tx, project.organizationId, projectId);
 
-      user.numProjectsCreated -= 1;
-      if (user.numProjectsCreated < 0) {
-        user.numProjectsCreated = 0;
-      }
-
-      await tx.update(User, { id: user.id }, { numProjectsCreated: user.numProjectsCreated });
+      // One less, relative to the row as it is now (never below 0): parallel deletes each take one off
+      await tx.decrement(User, { id: user.id, numProjectsCreated: MoreThan(0) }, 'numProjectsCreated', 1);
 
       // SaaS mode: the organization's cached counters lose the project's strings and its pending invitations
       const organization = await lockOrganizationForStrings(tx, project);
