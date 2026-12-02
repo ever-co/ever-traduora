@@ -447,6 +447,20 @@ describe('TranslationController (e2e)', () => {
       jest.spyOn(app.get(getRepositoryToken(Term)), 'findOne').mockRejectedValue(new Error('database is down'));
       await update('de_DE').expect(500);
     });
+
+    it('should answer 503 with Retry-After, not 404, when reading the term meets a deadlock', async () => {
+      const deadlock = Object.assign(new Error('Deadlock found when trying to get lock'), { code: 'ER_LOCK_DEADLOCK' });
+      jest.spyOn(app.get(getRepositoryToken(Term)), 'findOne').mockRejectedValue(deadlock);
+      await update('de_DE').expect(503).expect('Retry-After', '1');
+    });
+
+    it('should answer 400, not 500, for a term id that is not a string', async () => {
+      await request(app.getHttpServer())
+        .patch(`/api/v1/projects/${testProject.id}/translations/de_DE`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .send({ termId: { id: termId }, value: 'Hallo' })
+        .expect(400);
+    });
   });
 
   afterEach(async () => {

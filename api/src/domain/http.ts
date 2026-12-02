@@ -808,6 +808,8 @@ export class UpdateProjectPlanRequest {
 }
 
 export class UpdateTranslationRequest {
+  // A string: any other value would reach the database driver, which can fail on it (an object does on SQLite) with 500
+  @IsString()
   @IsNotEmpty()
   @ApiProperty()
   termId: string;
