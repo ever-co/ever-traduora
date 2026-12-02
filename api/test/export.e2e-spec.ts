@@ -623,11 +623,19 @@ describe('ExportController (e2e)', () => {
         .send({ termId: termTwoId, value: '' })
         .expect(200);
 
-      const frAll = await exportFlat('locale=fr');
-      expect(frAll).toMatchObject({ greeting: '', 'term.two': '' });
-      const frTranslated = await exportFlat('locale=fr&translatedOnly=true');
-      expect(Object.keys(frTranslated)).not.toContain('greeting');
-      expect(Object.keys(frTranslated)).not.toContain('term.two');
+      // Exact equality: a translation dropped by mistake must fail here, not only an empty one kept by mistake
+      expect(await exportFlat('locale=fr')).toEqual({ greeting: '', 'term.one': 'un', 'term.two': '' });
+      expect(await exportFlat('locale=fr&translatedOnly=true')).toEqual({ 'term.one': 'un' });
+    });
+
+    it('should keep every translated term when none is empty', async () => {
+      await request(app.getHttpServer())
+        .patch(`/api/v1/projects/${testProject.id}/translations/de_DE`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .send({ termId: termTwoId, value: 'zwei' })
+        .expect(200);
+
+      expect(await exportFlat('locale=de_DE&translatedOnly=true')).toEqual({ 'term.one': 'eins', 'term.two': 'zwei' });
     });
 
     it('should keep what the fallback locale fills in and leave out what is still empty', async () => {
