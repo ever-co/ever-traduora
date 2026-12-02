@@ -1,6 +1,9 @@
 import { Connection } from 'typeorm';
 import { INestApplication } from '@nestjs/common';
+import { getRepositoryToken } from '@nestjs/typeorm';
 import * as request from 'supertest';
+import { ProjectLocale } from '../src/entity/project-locale.entity';
+import { Term } from '../src/entity/term.entity';
 import './util';
 import { createAndMigrateApp, createTestProject, signupTestUser, TestingProject, TestingUser } from './util';
 
@@ -400,6 +403,64 @@ describe('TranslationController (e2e)', () => {
       .delete(`/api/v1/projects/${testProject.id}/translations/de_DE`)
       .set('Authorization', `Bearer ${anotherUser.accessToken}`)
       .expect(404);
+  });
+
+  describe('/api/v1/projects/:projectId/translations/:localeCode (PATCH) errors', () => {
+    const update = (localeCode: string, id: string = termId) =>
+      request(app.getHttpServer())
+        .patch(`/api/v1/projects/${testProject.id}/translations/${localeCode}`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .send({ termId: id, value: 'Hallo' });
+
+    beforeEach(async () => {
+      await request(app.getHttpServer())
+        .post(`/api/v1/projects/${testProject.id}/translations`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .send({ code: 'de_DE' })
+        .expect(201);
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('should answer 404 for a locale the project does not have', async () => {
+      await update('fr').expect(404);
+    });
+
+    it('should answer 404 for a term the project does not have', async () => {
+      await update('de_DE', '00000000-0000-4000-8000-000000000000').expect(404);
+    });
+
+    it('should still update an existing term and locale', async () => {
+      await update('de_DE')
+        .expect(200)
+        .expect(res => expect(res.body.data.value).toBe('Hallo'));
+    });
+
+    it('should answer 500, not 404, when reading the locale fails', async () => {
+      jest.spyOn(app.get(getRepositoryToken(ProjectLocale)), 'findOne').mockRejectedValue(new Error('database is down'));
+      await update('de_DE').expect(500);
+    });
+
+    it('should answer 500, not 404, when reading the term fails', async () => {
+      jest.spyOn(app.get(getRepositoryToken(Term)), 'findOne').mockRejectedValue(new Error('database is down'));
+      await update('de_DE').expect(500);
+    });
+
+    it('should answer 503 with Retry-After, not 404, when reading the term meets a deadlock', async () => {
+      const deadlock = Object.assign(new Error('Deadlock found when trying to get lock'), { code: 'ER_LOCK_DEADLOCK' });
+      jest.spyOn(app.get(getRepositoryToken(Term)), 'findOne').mockRejectedValue(deadlock);
+      await update('de_DE').expect(503).expect('Retry-After', '1');
+    });
+
+    it('should answer 400, not 500, for a term id that is not a string', async () => {
+      await request(app.getHttpServer())
+        .patch(`/api/v1/projects/${testProject.id}/translations/de_DE`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .send({ termId: { id: termId }, value: 'Hallo' })
+        .expect(400);
+    });
   });
 
   afterEach(async () => {

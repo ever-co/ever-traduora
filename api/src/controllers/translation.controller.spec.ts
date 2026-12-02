@@ -100,10 +100,9 @@ describe('TranslationController translation history', () => {
 
     const translationRepo = { manager };
     const projectLocaleRepo = {
-      findOneOrFail: jest.fn().mockResolvedValue({ id: 'locale-1' }),
       findOne: jest.fn().mockResolvedValue({ id: 'locale-1' }),
     };
-    const termRepo = { findOneOrFail: jest.fn().mockResolvedValue({ id: 'term-1', labels: [] }) };
+    const termRepo = { findOne: jest.fn().mockResolvedValue({ id: 'term-1', labels: [] }) };
     const historyRepo = { find: jest.fn().mockResolvedValue([]) };
     const auth = {
       getRequestUserOrClient: jest.fn(req => req.user),
@@ -261,11 +260,21 @@ describe('TranslationController translation history', () => {
 
     it('is not found for an unknown locale or term', async () => {
       const { controller, projectLocaleRepo, termRepo } = setup('a');
-      projectLocaleRepo.findOneOrFail.mockRejectedValueOnce(new Error('none'));
+      projectLocaleRepo.findOne.mockResolvedValueOnce(null);
       await expect(controller.update({ user }, 'project-1', 'xx', { termId: 'term-1', value: 'b' })).rejects.toThrow('project locale not found');
 
-      termRepo.findOneOrFail.mockRejectedValueOnce(new Error('none'));
+      termRepo.findOne.mockResolvedValueOnce(null);
       await expect(controller.update({ user }, 'project-1', 'de', { termId: 'nope', value: 'b' })).rejects.toThrow('project term not found');
+    });
+
+    it('lets a database error while reading the locale or the term through, not a not-found', async () => {
+      const { controller, projectLocaleRepo, termRepo } = setup('a');
+      const failure = new Error('deadlock detected');
+      projectLocaleRepo.findOne.mockRejectedValueOnce(failure);
+      await expect(controller.update({ user }, 'project-1', 'de', { termId: 'term-1', value: 'b' })).rejects.toBe(failure);
+
+      termRepo.findOne.mockRejectedValueOnce(failure);
+      await expect(controller.update({ user }, 'project-1', 'de', { termId: 'term-1', value: 'b' })).rejects.toBe(failure);
     });
 
     it('is not found, and writes nothing, when the locale or the term is deleted before the edit runs', async () => {

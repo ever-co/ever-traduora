@@ -212,31 +212,29 @@ export default class TranslationController {
     const user = this.auth.getRequestUserOrClient(req);
     await this.auth.authorizeProjectAction(user, projectId, ProjectAction.EditTranslation);
 
-    let projectLocale: ProjectLocale;
-    try {
-      projectLocale = await this.projectLocaleRepo.findOneOrFail({
-        where: {
-          locale: {
-            code: localeCode,
-          },
-          project: {
-            id: projectId,
-          },
+    // Only a locale or a term the project does not have is a 404: any other error (a deadlock, a lost connection)
+    // reaches the exception filter, which answers 503 or 500
+    const projectLocale = await this.projectLocaleRepo.findOne({
+      where: {
+        locale: {
+          code: localeCode,
         },
-      });
-    } catch (error) {
+        project: {
+          id: projectId,
+        },
+      },
+    });
+    if (!projectLocale) {
       throw new NotFoundException('project locale not found');
     }
 
-    let term: Term;
-    try {
-      term = await this.termRepo.findOneOrFail({
-        where: {
-          project: { id: projectId },
-          id: payload.termId,
-        },
-      });
-    } catch (error) {
+    const term = await this.termRepo.findOne({
+      where: {
+        project: { id: projectId },
+        id: payload.termId,
+      },
+    });
+    if (!term) {
       throw new NotFoundException('project term not found');
     }
 
