@@ -267,12 +267,13 @@ describe('Concurrent writes to one project (e2e)', () => {
         .labels.map(label => label.id)
         .sort(byValue);
 
-    // Runs `during` once, right after the first read of a `target` row by `findOneOrFail`, then goes on with what was read
-    const pauseAfterFirstRead = (target: any, during: () => Promise<void>) => {
-      const findOneOrFail = EntityManager.prototype.findOneOrFail;
+    // Runs `during` once, right after the first read of a `target` row by `read` (`findOneOrFail` unless given), then goes
+    // on with what was read
+    const pauseAfterFirstRead = (target: any, during: () => Promise<void>, read: 'findOne' | 'findOneOrFail' = 'findOneOrFail') => {
+      const original: (...args: any[]) => Promise<any> = EntityManager.prototype[read];
       let paused = false;
-      jest.spyOn(EntityManager.prototype, 'findOneOrFail').mockImplementation(async function (this: EntityManager, entity: any, options: any) {
-        const found = await findOneOrFail.call(this, entity, options);
+      jest.spyOn(EntityManager.prototype, read).mockImplementation(async function (this: EntityManager, entity: any, options: any) {
+        const found = await original.call(this, entity, options);
         if (entity === target && !paused) {
           paused = true;
           await during();
@@ -415,11 +416,16 @@ describe('Concurrent writes to one project (e2e)', () => {
         const [firstId, secondId] = [await createLabel('first'), await createLabel('second')];
         await termLabelRequest('post', firstId).expect(201);
 
-        // The second label is added to the term while the save waits right after its read of the term
+        // The second label is added to the term while the save waits right after its read of the term, which checks that
+        // the term exists (`findOne`) before the transaction that adds the translation
         let status: number;
-        pauseAfterFirstRead(Term, async () => {
-          status = (await termLabelRequest('post', secondId)).status;
-        });
+        pauseAfterFirstRead(
+          Term,
+          async () => {
+            status = (await termLabelRequest('post', secondId)).status;
+          },
+          'findOne',
+        );
         try {
           await saveFirstValue().expect(200);
         } finally {

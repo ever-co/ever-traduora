@@ -8,6 +8,77 @@ To download the source code for each release, check out [GitHub](https://github.
 
 ## next
 
+- Editing a translation (`PATCH /api/v1/projects/:projectId/translations/:localeCode`) answers 404 only when the
+  project does not have the locale or the term. Before, any error while looking them up was reported as 404 "not
+  found", so a database outage or deadlock during an edit looked like a missing term. Such an error now reaches the
+  exception filter, which answers 500, or 503 with `Retry-After` for a deadlock or lock timeout. A `termId` that is not
+  a string is refused with 400
+
+- Android XML import keeps the entities in the attributes of an inline tag: `<a href="?a=1&amp;b=2">here</a>` is
+  stored as it is in the file. Before, it was stored as `<a href="?a=1&b=2">here</a>`, which is not well-formed XML, and
+  `<b title="&amp;lt;b&amp;gt;">` was stored as `<b title="&lt;b&gt;">`, whose title now reads `<b>`. The text in the
+  tag was already kept escaped. `&`, `<` and `>` in an attribute are written as `&amp;`, `&lt;` and `&gt;`, also in a
+  tag nested in another one, and `"` as `&quot;`
+
+- Screen readers name the text fields of the Terms and Translations pages after their term: "Term greeting", "Context
+  of term greeting", and "Translation of greeting in fr" (the reference field names its own locale). Before, each
+  field was read as an unnamed edit field, and a filled one lost even its placeholder. The fields no longer share one
+  id, which a project with 100 terms repeated 200 times, and the label filter of the Terms page is named "Filter terms
+  by label"
+
+- An import file with a term longer than 255 characters, the most a term can have, is refused with 400 and a message
+  that names the term by its first 40 characters, and nothing in it is imported. Before, on Postgres and MySQL the whole
+  import failed with 404 "resource not found" without naming the term, which was common with gettext PO files, whose
+  keys are the source sentences; on SQLite the term was stored, and its context could not be saved afterwards. Such a
+  term that SQLite stored already still imports its translations. The web app now shows the reason the API gives for an
+  import it refuses, such as the line of a malformed CSV file
+
+- An import file with a translation larger than 65,535 bytes in UTF-8, the most MySQL stores, is refused with 400 and
+  a message that names its term by its first 40 characters, and nothing in it is imported. Before, on MySQL the whole
+  import failed with 404 "resource not found" without naming the term; on SQLite and Postgres the value was stored. The
+  size is counted in bytes: 20,000 emoji are 80,000 bytes. The check applies on every database, so a file imports the
+  same way on each, and a translation the import does not write (a filled one, with overwrite set to false) is not
+  checked
+
+- Screen readers name the role menu of each row of the Team and API Keys pages after its member, invite or API client:
+  "Change role of Ada Lovelace, now Editor". Before, every row was read as "Editor, button" with no word of whose role
+  it changes. The menu buttons no longer share the id `roleSelect`, which the page repeated once per row, and are
+  plain buttons (`type="button"`), so they cannot submit a form
+
+- The list of the translations of a locale (`GET /api/v1/projects/:projectId/translations/:localeCode`) answers 404
+  from its locale lookup only when the project does not have that locale (the access check still refuses a missing
+  or inaccessible project before that: 404, or 403 `organization_suspended` for a suspended organization). Before, a database error while it read the locale or its
+  translations was answered with 404 too, so a client pulling translations took a deadlock or a lost connection for a
+  deleted locale. A deadlock or a lock timeout now answers 503 with `Retry-After`, as on the other routes, and any other
+  database error goes to the shared exception filter: 500, unless the filter maps it to another status (409 for a
+  duplicate key, 404 for a malformed UUID on PostgreSQL)
+
+## 0.25.0
+
+Released 2026-11-30.
+
+- Organizations: every project and every account now belongs to an organization. The upgrade puts every existing
+  project and user into one default organization (`TR_DEFAULT_ORGANIZATION_NAME`, "My organization" by default): the
+  account with `TR_ADMIN_EMAIL` becomes its owner (else the earliest project admin, else the earliest account),
+  everyone else a member, and nobody gets access to a project they could not open before. With `TR_SAAS_ENABLED` unset,
+  the default, the web app shows no organization and works as before. `TR_SAAS_ENABLED=true` is the hosted,
+  multi-tenant mode of app.traduora.co: an organization per sign-up, plans with seat and string limits, e-mail
+  confirmation, terms acceptance, and a bot check once the Turnstile keys are set. See [Configuration](configuration.md)
+
+- Security headers on every install: a Content-Security-Policy that allows the app itself and Google Fonts (and
+  Cloudflare Turnstile and the Ever ID issuer when they are configured), HSTS when `TR_VIRTUAL_HOST` is https, and
+  helmet's other headers. A browser now refuses to show Traduora in a frame of another site, and refuses scripts that a
+  proxy injects into its pages. `TR_CORS_ORIGINS` limits CORS to a list of origins, and `TR_TRUST_PROXY` lets the rate
+  limits see each visitor's own address behind a reverse proxy
+
+- Export API: `GET /api/v1/projects/:projectId/exports` takes an optional `labelId` and then exports only the terms
+  that carry that label, so a build or CI job can fetch the strings of one feature instead of the whole project. It
+  combines with `untranslated` and `fallbackLocale` (the fallback locale does not bring back terms the label left
+  out). A `labelId` that is not a label id answers 400, and one that is not a label of the project answers 404.
+  Without `labelId` the export is the same as before
+
+- [PR-555:](https://github.com/ever-co/ever-traduora/pull/555) Fix slow flat exports (JSON flat, YAML flat, properties, strings, gettext) for projects with many terms (thanks @joelsoedito)
+
 - SQLite: deleting a term or a locale deletes its translations again. Since two old migrations rebuilt the translation
   table without its foreign keys, those translations stayed in the database. The upgrade restores the foreign keys and
   removes the translations left behind by terms and locales deleted before; every other translation and its labels stay.

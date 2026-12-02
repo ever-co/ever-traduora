@@ -501,6 +501,86 @@ describe('ExportController (e2e)', () => {
       .expect(404);
   });
 
+  describe('labelId', () => {
+    const createLabel = async (project: TestingProject, user: TestingUser, value: string): Promise<string> => {
+      const res = await request(app.getHttpServer())
+        .post(`/api/v1/projects/${project.id}/labels`)
+        .set('Authorization', `Bearer ${user.accessToken}`)
+        .send({ value, color: '#ff0000' })
+        .expect(201);
+      return res.body.data.id;
+    };
+
+    const exportFlat = async (query: string): Promise<Record<string, string>> => {
+      const res = await request(app.getHttpServer())
+        .get(`/api/v1/projects/${testProject.id}/exports?format=jsonflat&${query}`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .expect(200);
+      return JSON.parse(Buffer.from(res.body).toString('utf-8'));
+    };
+
+    let labelId: string;
+
+    beforeEach(async () => {
+      labelId = await createLabel(testProject, testingUser, 'checkout');
+      await request(app.getHttpServer())
+        .post(`/api/v1/projects/${testProject.id}/labels/${labelId}/terms/${termOneId}`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .expect(201);
+    });
+
+    it('should export only the terms that carry the label', async () => {
+      expect(await exportFlat(`locale=de_DE&labelId=${labelId}`)).toEqual({ 'term.one': 'eins' });
+    });
+
+    it('should export every term when no label is given', async () => {
+      expect(await exportFlat('locale=de_DE')).toEqual({ 'term.one': 'eins', 'term.two': 'zwei' });
+    });
+
+    it('should not bring back terms the label left out through the fallback locale', async () => {
+      await request(app.getHttpServer())
+        .post(`/api/v1/projects/${testProject.id}/translations`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .send({ code: 'nl' })
+        .expect(201);
+
+      expect(await exportFlat(`locale=nl&fallbackLocale=de_DE&labelId=${labelId}`)).toEqual({ 'term.one': 'eins' });
+    });
+
+    it('should combine with untranslated', async () => {
+      await request(app.getHttpServer())
+        .patch(`/api/v1/projects/${testProject.id}/translations/de_DE`)
+        .set('Authorization', `Bearer ${testingUser.accessToken}`)
+        .send({ termId: termTwoId, value: '' })
+        .expect(200);
+
+      // term.two is untranslated, but it does not carry the label
+      expect(await exportFlat(`locale=de_DE&untranslated=true&labelId=${labelId}`)).toEqual({});
+      expect(await exportFlat('locale=de_DE&untranslated=true')).toEqual({ 'term.two': '' });
+    });
+
+    it('should answer 404 for a label that is not in the project', async () => {
+      const otherProject = await createTestProject(app, anotherUser);
+      const otherLabelId = await createLabel(otherProject, anotherUser, 'checkout');
+
+      for (const id of [otherLabelId, '00000000-0000-4000-8000-000000000000']) {
+        await request(app.getHttpServer())
+          .get(`/api/v1/projects/${testProject.id}/exports?locale=de_DE&format=jsonflat&labelId=${id}`)
+          .set('Authorization', `Bearer ${testingUser.accessToken}`)
+          .expect(404);
+      }
+    });
+
+    it('should answer 400 for a labelId that is not an id or is repeated', async () => {
+      for (const labelParam of ['labelId=checkout', `labelId=${labelId}&labelId=${labelId}`, 'labelId=']) {
+        await request(app.getHttpServer())
+          .get(`/api/v1/projects/${testProject.id}/exports?locale=de_DE&format=jsonflat&${labelParam}`)
+          .set('Authorization', `Bearer ${testingUser.accessToken}`)
+          .expect(400);
+      }
+    });
+  });
+
   it('/api/v1/projects/:projectId/exports (GET) should send an ETag and answer a matching If-None-Match with an empty 304', async () => {
     const url = `/api/v1/projects/${testProject.id}/exports?locale=de_DE&format=jsonflat&untranslated=false`;
     const get = (ifNoneMatch?: string) => {

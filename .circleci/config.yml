@@ -3,6 +3,31 @@ version: 2.1
 orbs:
   node: circleci/node@7.1.0
 
+commands:
+  # Yarn comes from the npm registry, as in .github/workflows/ci.yml. The orb's own "install-yarn: true" downloads a
+  # tarball from yarnpkg.com and untars it unchecked: when that download is not a tarball, the job fails at random with
+  # "gzip: stdin: not in gzip format" before a single test runs
+  install-yarn-from-npm:
+    steps:
+      - run:
+          name: Install Yarn 1.22.22 from npm
+          command: |
+            for attempt in 1 2 3; do
+              if npm install --global --ignore-scripts yarn@1.22.22; then
+                break
+              fi
+              echo "npm install of yarn@1.22.22 failed (attempt $attempt of 3)"
+              if [ "$attempt" -lt 3 ]; then
+                sleep 10
+              fi
+            done
+            version="$(yarn --version 2>/dev/null || true)"
+            if [ "$version" != "1.22.22" ]; then
+              echo "Yarn 1.22.22 is not installed (yarn --version printed '$version')"
+              exit 1
+            fi
+            echo "Yarn $version installed from npm at $(command -v yarn)"
+
 defaults: &defaults
   # put here anything which is common between all jobs
   # we define default work dir, however almost every job redefine it
@@ -16,8 +41,9 @@ jobs:
     steps:
       - checkout
       - node/install:
-          install-yarn: true
+          install-yarn: false
           node-version: '26.12.1'
+      - install-yarn-from-npm
       - run: node --version
       - restore_cache:
           keys:
@@ -52,8 +78,9 @@ jobs:
     steps:
       - checkout
       - node/install:
-          install-yarn: true
+          install-yarn: false
           node-version: '26.12.1'
+      - install-yarn-from-npm
       - run: node --version
       - restore_cache:
           keys:
@@ -91,8 +118,9 @@ jobs:
     steps:
       - checkout
       - node/install:
-          install-yarn: true
+          install-yarn: false
           node-version: '26.12.1'
+      - install-yarn-from-npm
       - run: node --version
       - restore_cache:
           keys:
@@ -123,7 +151,7 @@ jobs:
     steps:
       - checkout
       - node/install:
-          install-yarn: true
+          install-yarn: false
           node-version: '26.12.1'
       - run: node --version
       - setup_remote_docker
@@ -138,7 +166,7 @@ jobs:
     steps:
       - checkout
       - node/install:
-          install-yarn: true
+          install-yarn: false
           node-version: '26.12.1'
       - run: node --version
       - setup_remote_docker

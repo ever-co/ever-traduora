@@ -10,7 +10,12 @@
 
       <ng-container *ngIf="canEdit; else elseTemplate">
         <div ngbDropdown class="d-flex" placement="bottom-right">
-          <button class="badge badge-secondary border-0" id="roleSelect" ngbDropdownToggle>
+          <button
+            type="button"
+            class="badge badge-secondary border-0"
+            ngbDropdownToggle
+            [attr.aria-label]="'Change role of ' + user.name + ', now ' + (user.role | titlecase)"
+          >
             {{ user.role | titlecase }}
           </button>
           <div ngbDropdownMenu>

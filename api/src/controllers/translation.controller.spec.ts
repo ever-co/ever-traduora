@@ -100,10 +100,9 @@ describe('TranslationController translation history', () => {
 
     const translationRepo = { manager };
     const projectLocaleRepo = {
-      findOneOrFail: jest.fn().mockResolvedValue({ id: 'locale-1' }),
       findOne: jest.fn().mockResolvedValue({ id: 'locale-1' }),
     };
-    const termRepo = { findOneOrFail: jest.fn().mockResolvedValue({ id: 'term-1', labels: [] }) };
+    const termRepo = { findOne: jest.fn().mockResolvedValue({ id: 'term-1', labels: [] }) };
     const historyRepo = { find: jest.fn().mockResolvedValue([]) };
     const auth = {
       getRequestUserOrClient: jest.fn(req => req.user),
@@ -261,11 +260,21 @@ describe('TranslationController translation history', () => {
 
     it('is not found for an unknown locale or term', async () => {
       const { controller, projectLocaleRepo, termRepo } = setup('a');
-      projectLocaleRepo.findOneOrFail.mockRejectedValueOnce(new Error('none'));
+      projectLocaleRepo.findOne.mockResolvedValueOnce(null);
       await expect(controller.update({ user }, 'project-1', 'xx', { termId: 'term-1', value: 'b' })).rejects.toThrow('project locale not found');
 
-      termRepo.findOneOrFail.mockRejectedValueOnce(new Error('none'));
+      termRepo.findOne.mockResolvedValueOnce(null);
       await expect(controller.update({ user }, 'project-1', 'de', { termId: 'nope', value: 'b' })).rejects.toThrow('project term not found');
+    });
+
+    it('lets a database error while reading the locale or the term through, not a not-found', async () => {
+      const { controller, projectLocaleRepo, termRepo } = setup('a');
+      const failure = new Error('deadlock detected');
+      projectLocaleRepo.findOne.mockRejectedValueOnce(failure);
+      await expect(controller.update({ user }, 'project-1', 'de', { termId: 'term-1', value: 'b' })).rejects.toBe(failure);
+
+      termRepo.findOne.mockRejectedValueOnce(failure);
+      await expect(controller.update({ user }, 'project-1', 'de', { termId: 'term-1', value: 'b' })).rejects.toBe(failure);
     });
 
     it('is not found, and writes nothing, when the locale or the term is deleted before the edit runs', async () => {
@@ -282,6 +291,60 @@ describe('TranslationController translation history', () => {
         expect(manager.save).not.toHaveBeenCalled();
         expect(state.history).toEqual([]);
       }
+    });
+  });
+
+  describe('findOne', () => {
+    function setupList() {
+      const date = new Date('2026-01-02T03:04:05Z');
+      const translationRepo = {
+        find: jest.fn().mockResolvedValue([
+          { term: { id: 'term-1' }, value: 'Hallo', labels: [{ id: 'label-1' }], date },
+          { term: null, value: 'orphan', labels: [], date },
+        ]),
+      };
+      const projectLocaleRepo = { findOne: jest.fn().mockResolvedValue({ id: 'locale-1' }) };
+      const auth = {
+        getRequestUserOrClient: jest.fn(req => req.user),
+        authorizeProjectAction: jest.fn().mockResolvedValue({ project: { id: 'project-1' } }),
+      };
+      const controller = new TranslationController(
+        auth as any,
+        translationRepo as any,
+        projectLocaleRepo as any,
+        null as any,
+        null as any,
+        null as any,
+      );
+      return { controller, translationRepo, projectLocaleRepo, date };
+    }
+
+    it('lists the translations of the locale, leaving out those without a term', async () => {
+      const { controller, translationRepo, date } = setupList();
+
+      const result = await controller.findOne({ user }, 'project-1', 'de');
+
+      expect(result.data).toEqual([{ termId: 'term-1', value: 'Hallo', labels: [{ id: 'label-1' }], date }]);
+      expect(translationRepo.find).toHaveBeenCalledWith(expect.objectContaining({ where: { projectLocale: { id: 'locale-1' } } }));
+    });
+
+    it('is not found for a locale the project does not have', async () => {
+      const { controller, projectLocaleRepo, translationRepo } = setupList();
+      projectLocaleRepo.findOne.mockResolvedValue(null);
+
+      await expect(controller.findOne({ user }, 'project-1', 'xx')).rejects.toBeInstanceOf(NotFoundException);
+      expect(translationRepo.find).not.toHaveBeenCalled();
+    });
+
+    it('keeps a database failure as it is, instead of answering that the locale was not found', async () => {
+      const { controller, translationRepo, projectLocaleRepo } = setupList();
+      const deadlock = Object.assign(new Error('Deadlock found when trying to get lock'), { code: 'ER_LOCK_DEADLOCK' });
+
+      translationRepo.find.mockRejectedValueOnce(deadlock);
+      await expect(controller.findOne({ user }, 'project-1', 'de')).rejects.toBe(deadlock);
+
+      projectLocaleRepo.findOne.mockRejectedValueOnce(deadlock);
+      await expect(controller.findOne({ user }, 'project-1', 'de')).rejects.toBe(deadlock);
     });
   });
 

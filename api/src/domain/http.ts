@@ -10,6 +10,7 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
+  IsUUID,
   Length,
   Matches,
   MaxLength,
@@ -807,6 +808,8 @@ export class UpdateProjectPlanRequest {
 }
 
 export class UpdateTranslationRequest {
+  // A string: any other value would reach the database driver, which can fail on it (an object does on SQLite) with 500
+  @IsString()
   @IsNotEmpty()
   @ApiProperty()
   termId: string;
@@ -847,6 +850,13 @@ export class ExportQuery {
   @ApiProperty()
   @IsOptional()
   untranslated: boolean;
+
+  @IsUUID()
+  @ApiPropertyOptional({
+    description: 'Export only the terms that carry this label of the project (e.g. the strings of one feature). Absent exports every term.',
+  })
+  @IsOptional()
+  labelId?: string;
 
   @IsEnum(ImportExportFormat)
   @ApiProperty({ enum: ImportExportFormat })

@@ -54,6 +54,7 @@
                     showLength="true"
                     [value]="translationView.value"
                     [saveTarget]="currentLocale.code"
+                    [ariaLabel]="'Translation of ' + translationView.term.value + ' in ' + currentLocale.code"
                     placeholder="Not translated yet"
                     (save)="updateTranslation(project.id, currentLocale.code, translationView.term.id, $event)"
                   >
@@ -99,6 +100,7 @@
                     showLength="true"
                     [value]="translationView.valueRef"
                     [saveTarget]="referenceLocale.code"
+                    [ariaLabel]="'Translation of ' + translationView.term.value + ' in ' + referenceLocale.code"
                     placeholder="Not translated yet"
                     (save)="updateTranslation(project.id, referenceLocale.code, translationView.term.id, $event)"
                   >

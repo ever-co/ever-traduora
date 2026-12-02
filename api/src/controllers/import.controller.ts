@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Controller,
   HttpCode,
+  HttpException,
   HttpStatus,
   NotFoundException,
   Param,
@@ -45,10 +46,16 @@ import { phpParser } from '../formatters/php';
 import { ApiFile } from './../decorators/api-file.decorator';
 import { resXParser } from '../formatters/resx';
 import { arbParser } from '../formatters/arb';
-import { OrganizationException, PaymentRequiredException, PlanLimitException } from './../errors';
+import { MalformedImportException, OrganizationException, PaymentRequiredException, PlanLimitException } from './../errors';
 import { lockOrganizationForStrings } from '../services/organization/organization-membership';
 import { assertProjectStrings, recountStrings } from '../services/organization/organization-usage';
 import { Access } from '../access/access.decorator';
+
+/** The most characters a term can have: the term column is varchar(255), and the term routes take no more. */
+const MAX_TERM_LENGTH = 255;
+
+/** The most bytes (UTF-8) a translation can have: on MySQL its value and history columns are TEXT, which hold no more. */
+const MAX_TRANSLATION_BYTES = 65535;
 
 @Controller('api/v1/projects/:projectId/imports')
 @ApiTags('Imports')
@@ -148,6 +155,11 @@ export class ImportController {
         // Resolve which terms / translations to add or update
         const termsToAdd = this.determineTermsToAdd(existingTerms, incoming.translations, membership.project);
 
+        // Before any term is written (the transaction undoes the locale created above): Postgres and MySQL refuse a longer
+        // term, which would fail the whole import later without naming the term at fault. Only the terms the import adds:
+        // a longer term that SQLite stored before this check keeps its translations importable
+        this.assertTermLengths(termsToAdd);
+
         // Check the plan limit against the counts as they stand inside this transaction (the project is locked, and the
         // locale is already counted if this import created it), so no locale is counted twice
         const project = await entityManager.findOneOrFail(Project, { where: { id: membership.project.id }, relations: ['plan'] });
@@ -168,6 +180,11 @@ export class ImportController {
         if (query.overwrite === false) {
           translationsToAdd = this.withoutStoredTranslations(translationsToAdd, stored);
         }
+
+        // Before any translation is written (the transaction undoes the terms and the locale added above): MySQL refuses a
+        // larger value, which would fail the whole import later without naming its term. Checked on every database, so a
+        // file imports the same way on each of them
+        this.assertTranslationSizes(translationsToAdd, allTerms);
 
         await entityManager.increment(Project, { id: membership.project.id }, 'termsCount', termsToAdd.length);
 
@@ -230,9 +247,40 @@ export class ImportController {
       } else if (isTransientDatabaseError(error)) {
         // Answered as such (try again), not as a missing resource
         throw error;
+      } else if (error instanceof HttpException) {
+        throw error;
       } else {
         throw new NotFoundException();
       }
+    }
+  }
+
+  /**
+   * Refuses an import that adds a term longer than the term column holds, naming the first such term by its start. Counted in
+   * characters (code points), as the databases count them: a term of 255 emoji is 510 UTF-16 code units, and fits.
+   */
+  private assertTermLengths(termsToAdd: Term[]): void {
+    // A string of at most 255 code units has at most 255 code points: only longer ones are counted
+    const tooLong = termsToAdd.find(term => term.value.length > MAX_TERM_LENGTH && [...term.value].length > MAX_TERM_LENGTH);
+    if (tooLong) {
+      const start = [...tooLong.value].slice(0, 40).join('');
+      throw new MalformedImportException(`The term "${start}…" is longer than ${MAX_TERM_LENGTH} characters`);
+    }
+  }
+
+  /**
+   * Refuses an import that writes a translation larger than MySQL holds, naming the term of the first such translation by
+   * its start. Counted in UTF-8 bytes, as MySQL counts them: 20,000 emoji are 80,000 bytes, and do not fit.
+   */
+  private assertTranslationSizes(translations: Translation[], terms: Term[]): void {
+    // A UTF-16 code unit is at most 3 bytes in UTF-8: only longer values are measured
+    const tooLarge = translations.find(
+      translation => translation.value.length > MAX_TRANSLATION_BYTES / 3 && Buffer.byteLength(translation.value, 'utf8') > MAX_TRANSLATION_BYTES,
+    );
+    if (tooLarge) {
+      const term = [...(terms.find(candidate => candidate.id === tooLarge.termId)?.value ?? '')];
+      const name = term.length > 40 ? `${term.slice(0, 40).join('')}…` : term.join('');
+      throw new MalformedImportException(`The translation of the term "${name}" is larger than ${MAX_TRANSLATION_BYTES} bytes`);
     }
   }
 
@@ -417,7 +465,8 @@ export class ImportController {
           throw new Error('Export format not implemented');
       }
     } catch (err) {
-      throw new BadRequestException('Malformed import file');
+      const detail = err instanceof Error && err.message ? `: ${err.message}` : '';
+      throw new MalformedImportException(`Malformed import file${detail}`);
     }
   }
 }
