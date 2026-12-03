@@ -228,6 +228,10 @@ describe('ProjectController (e2e)', () => {
   const createProject = (user: TestingUser) =>
     request(app.getHttpServer()).post('/api/v1/projects').set('Authorization', `Bearer ${user.accessToken}`).send({ name: 'My project' });
 
+  // Listen once, so that supertest does not close a server of its own while parallel requests use it
+  // (as concurrent-writes.e2e-spec.ts does); afterEach closes the app and its listener
+  const listenOnce = () => app.listen(0, '127.0.0.1');
+
   const countedProjects = async (user: TestingUser) =>
     (
       await app
@@ -237,6 +241,7 @@ describe('ProjectController (e2e)', () => {
     ).numProjectsCreated;
 
   it('/api/v1/projects (POST) should not let parallel requests pass the limit of projects per user', async () => {
+    await listenOnce();
     for (let i = 0; i < 98; i++) {
       await createProject(testingUser).expect(201);
     }
@@ -256,12 +261,14 @@ describe('ProjectController (e2e)', () => {
   });
 
   it('/api/v1/projects (POST) should count every one of parallel creates', async () => {
+    await listenOnce();
     const responses = await Promise.all(Array.from({ length: 3 }, () => createProject(testingUser)));
     expect(responses.map(res => res.status)).toEqual([201, 201, 201]);
     expect(await countedProjects(testingUser)).toBe(3);
   });
 
   it('/api/v1/projects/:projectId (DELETE) should count every one of parallel deletes', async () => {
+    await listenOnce();
     const created = [await createProject(testingUser), await createProject(testingUser), await createProject(testingUser)];
     expect(await countedProjects(testingUser)).toBe(3);
 
@@ -277,6 +284,7 @@ describe('ProjectController (e2e)', () => {
   });
 
   it('/api/v1/projects/:projectId (DELETE) should count a project once when it is deleted by parallel requests', async () => {
+    await listenOnce();
     const created = [await createProject(testingUser), await createProject(testingUser), await createProject(testingUser)];
     const projectId = created[0].body.data.id;
 
