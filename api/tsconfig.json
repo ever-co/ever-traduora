@@ -12,7 +12,8 @@
     "target": "es6",
     "sourceMap": true,
     "outDir": "../dist",
-    "baseUrl": "./src"
+    "baseUrl": "./src",
+    "types": ["jest", "node"]
   },
   "include": ["src/**/*", "test/**/*"],
   "exclude": ["node_modules"]
