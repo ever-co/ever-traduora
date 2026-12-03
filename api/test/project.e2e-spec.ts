@@ -229,7 +229,12 @@ describe('ProjectController (e2e)', () => {
     request(app.getHttpServer()).post('/api/v1/projects').set('Authorization', `Bearer ${user.accessToken}`).send({ name: 'My project' });
 
   const countedProjects = async (user: TestingUser) =>
-    (await app.get(Connection).getRepository(User).findOneOrFail({ where: { id: user.id } })).numProjectsCreated;
+    (
+      await app
+        .get(Connection)
+        .getRepository(User)
+        .findOneOrFail({ where: { id: user.id } })
+    ).numProjectsCreated;
 
   it('/api/v1/projects (POST) should not let parallel requests pass the limit of projects per user', async () => {
     for (let i = 0; i < 98; i++) {
@@ -263,7 +268,9 @@ describe('ProjectController (e2e)', () => {
     const responses = await Promise.all(
       created
         .slice(0, 2)
-        .map(res => request(app.getHttpServer()).delete(`/api/v1/projects/${res.body.data.id}`).set('Authorization', `Bearer ${testingUser.accessToken}`)),
+        .map(res =>
+          request(app.getHttpServer()).delete(`/api/v1/projects/${res.body.data.id}`).set('Authorization', `Bearer ${testingUser.accessToken}`),
+        ),
     );
     expect(responses.map(res => res.status)).toEqual([204, 204]);
     expect(await countedProjects(testingUser)).toBe(1);
