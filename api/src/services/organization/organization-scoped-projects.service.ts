@@ -35,8 +35,12 @@ export class OrganizationScopedProjects {
     return this.projects.findOneByOrFail({ id: projectId, organizationId });
   }
 
-  /** Deletes the project of the organization (its terms, locales, translations and memberships go with it). */
-  async delete(tx: EntityManager, organizationId: string, projectId: string): Promise<void> {
-    await tx.delete(Project, { id: projectId, organizationId });
+  /**
+   * Deletes the project of the organization (its terms, locales, translations and memberships go with it). Answers
+   * whether this call deleted it: false when another request already had.
+   */
+  async delete(tx: EntityManager, organizationId: string, projectId: string): Promise<boolean> {
+    const result = await tx.delete(Project, { id: projectId, organizationId });
+    return (result.affected ?? 0) > 0;
   }
 }
