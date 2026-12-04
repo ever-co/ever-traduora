@@ -44,7 +44,7 @@
     "@semantic-release/git": "^10.0.1",
     "@semantic-release/github": "^11.0.1",
     "@semantic-release/npm": "^12.0.1",
-    "cloc": "^2.4.0-cloc",
+    "cloc": "^2.11.0",
     "codelyzer": "^6.0.2",
     "commitizen": "^4.3.1",
     "concurrently": "^9.1.2",
@@ -55,12 +55,12 @@
     "husky": "^9.1.7",
     "lerna": "^8.2.1",
     "lerna-changelog": "^2.2.0",
-    "prettier": "^3.5.3",
+    "prettier": "^3.10.2",
     "prettier-tslint": "^0.4.2",
-    "pretty-quick": "^4.1.1",
-    "rimraf": "^6.0.1",
+    "pretty-quick": "^4.2.2",
+    "rimraf": "^6.1.4",
     "semantic-release": "^24.2.3",
-    "snyk": "^1.1296.1"
+    "snyk": "^1.1309.1"
   },
   "config": {
     "commitizen": {
