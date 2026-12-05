@@ -42,22 +42,22 @@
 		"@mdx-js/react": "^3.0.0",
 		"clsx": "^2.0.0",
 		"docusaurus-plugin-sentry": "^2.0.0",
-		"dotenv": "^16.4.5",
+		"dotenv": "^18.0.10",
 		"prism-react-renderer": "^2.3.0",
-		"react": "^18.3.1",
-		"react-dom": "^18.3.1"
+		"react": "^19.3.1",
+		"react-dom": "^19.3.1"
 	},
 	"devDependencies": {
 		"@docusaurus/module-type-aliases": "^3.9.2",
 		"@docusaurus/tsconfig": "^3.9.2",
 		"@docusaurus/types": "^3.9.2",
 		"@tailwindcss/postcss": "^4.0.0",
-		"@types/react": "^18.3.12",
-		"@types/react-dom": "^18.3.1",
+		"@types/react": "^19.3.3",
+		"@types/react-dom": "^19.3.0",
 		"postcss": "^8.5.3",
 		"tailwind-merge": "^3.0.1",
 		"tailwindcss": "^4.0.0",
-		"typescript": "~5.6.2"
+		"typescript": "~7.0.2"
 	},
 	"browserslist": {
 		"production": [
